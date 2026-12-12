@@ -454,7 +454,7 @@ bool NamespaceManager::EnsureHolder(const std::string& space_id,
     // range-for iterator into the same map is alive.
     bool has_stale_holder = false;
     for (const auto& pair : holders_) {
-        if (pair.second.space_id == space_id && pair.second.signature != signature) {
+        if (pair.second.space_id == space_id && !(pair.second.signature == signature)) {
             has_stale_holder = true;
             break;
         }

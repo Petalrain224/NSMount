@@ -90,7 +90,28 @@ jobs:
           ls -l "$APK"
           "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$APK"
       - name: Build native binaries
-        run: ./scripts/build-native.sh
+        run: |
+          set -o pipefail
+          ./scripts/build-native.sh 2>&1 | tee native-build.log
+      - name: Show native diagnostics
+        if: failure()
+        run: |
+          set +e
+          grep -nE '(^e: |error:|FAILED:|CMake Error|ninja: build stopped|undefined reference)' native-build.log | head -100 > native-errors.txt
+          cat native-errors.txt
+          while IFS= read -r line; do
+            line="${line//'%'/'%25'}"
+            line="${line//$'\r'/'%0D'}"
+            line="${line//$'\n'/'%0A'}"
+            echo "::error title=Native build failure::$line"
+          done < native-errors.txt
+          {
+            echo '### Native build failure'
+            echo '```'
+            cat native-errors.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
       - name: Package module
         run: ./scripts/package-module.sh
       - name: Upload APK

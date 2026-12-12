@@ -19,3 +19,10 @@ app/src/main/jniLibs/
 # OS noise
 .DS_Store
 Thumbs.db
+
+# Local CI inspection files
+/checks.json
+/host.html
+/jobs.json
+/runs.json
+/t.out

@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.ptr24.nsmount
+
+import java.util.concurrent.TimeUnit
+
+data class RootResult(val exitCode: Int, val output: String) {
+    val ok: Boolean get() = exitCode == 0
+}
+
+/**
+ * Runs a fixed shell script through `su`. User-controlled values must never be
+ * interpolated as shell syntax; callers should base64-encode data and use
+ * shell-escaped paths built from validated IDs.
+ */
+class RootShell {
+    fun run(script: String, timeoutSeconds: Long = 30): RootResult {
+        return try {
+            val process = ProcessBuilder("su", "-c", "sh")
+                .redirectErrorStream(true)
+                .start()
+            process.outputStream.bufferedWriter().use { writer ->
+                writer.write(script)
+                if (!script.endsWith("\n")) writer.write("\n")
+                writer.write("exit\n")
+            }
+            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                return RootResult(-1, "root shell timed out")
+            }
+            RootResult(process.exitValue(), process.inputStream.bufferedReader().readText())
+        } catch (error: Exception) {
+            RootResult(-1, error.message ?: error.javaClass.simpleName)
+        }
+    }
+}
+
+fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"

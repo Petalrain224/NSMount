@@ -1,2 +1,3 @@
-# Explicitly shared subtrees use the existing public-storage label on the backing filesystem.
-allow fuse labeledfs filesystem associate
+# NSMount only mounts inside holder-owned private namespaces and uses an
+# abstract root-only Unix socket. Keep policy additions empty unless a device
+# vendor policy explicitly denies the Zygisk companion or mount operations.

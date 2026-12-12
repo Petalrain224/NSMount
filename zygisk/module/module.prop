@@ -1,6 +1,6 @@
-id=yg_storage_isolation
-name=Storage Isolation Rebuild
-version=0.8.15
-versionCode=23
-author=Storage Isolation Rebuild
-description=Storage isolation for Magisk 31+ or KernelSU with NyaZygisk v2.5 (364)+; configure applications in the manager
+id=nsmount
+name=NSMount Manager
+version=0.1.0
+versionCode=1
+author=Petalrain224
+description=Mount-namespace manager: map selected apps into independently configured private namespaces.

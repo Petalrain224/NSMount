@@ -3,14 +3,23 @@
 MODDIR=${0%/*}
 [ -e "$MODDIR/disable" ] && exit 0
 [ -e "$MODDIR/remove" ] && exit 0
+
 (
-    umask 077
-    while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done
-    [ -L /data/adb/storage-isolation ] && exit 1
-    mkdir -p /data/adb/storage-isolation
-    if [ -f /data/adb/storage-isolation/boot.log ] && [ "$(wc -c < /data/adb/storage-isolation/boot.log)" -gt 262144 ]; then
-        tail -c 131072 /data/adb/storage-isolation/boot.log > /data/adb/storage-isolation/boot.log.tmp &&
-            mv /data/adb/storage-isolation/boot.log.tmp /data/adb/storage-isolation/boot.log
-    fi
-    exec "$MODDIR/bin/daemon" --restore --worker-path "$MODDIR/bin/mount-worker" >>/data/adb/storage-isolation/boot.log 2>&1
+  umask 077
+  while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done
+
+  mkdir -p /data/adb/nsmount/spaces
+  chmod 0700 /data/adb/nsmount /data/adb/nsmount/spaces
+  [ -f /data/adb/nsmount/apps.conf ] || : > /data/adb/nsmount/apps.conf
+  chmod 0600 /data/adb/nsmount/apps.conf
+
+  LOG=/data/adb/nsmount/daemon.log
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 262144 ]; then
+    tail -c 131072 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+  fi
+
+  if ! pidof nsmount-daemon >/dev/null 2>&1; then
+    "$MODDIR/bin/nsmount-daemon" --data-root /data/adb/nsmount --socket nsmount \
+      </dev/null >>"$LOG" 2>&1 &
+  fi
 ) </dev/null >/dev/null 2>&1 &

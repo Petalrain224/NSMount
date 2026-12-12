@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "nsmount_ipc.h"
+
+#include <errno.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <vector>
+
+namespace nsmount {
+namespace {
+
+void AppendU32(std::string& out, uint32_t value) {
+    out.push_back(static_cast<char>(value & 0xffu));
+    out.push_back(static_cast<char>((value >> 8) & 0xffu));
+    out.push_back(static_cast<char>((value >> 16) & 0xffu));
+    out.push_back(static_cast<char>((value >> 24) & 0xffu));
+}
+
+void AppendI32(std::string& out, int32_t value) {
+    AppendU32(out, static_cast<uint32_t>(value));
+}
+
+bool ReadU32(const char* data, size_t length, size_t& offset, uint32_t& value) {
+    if (length - offset < 4) return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(data + offset);
+    value = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    offset += 4;
+    return true;
+}
+
+bool ReadI32(const char* data, size_t length, size_t& offset, int32_t& value) {
+    uint32_t raw = 0;
+    if (!ReadU32(data, length, offset, raw)) return false;
+    value = static_cast<int32_t>(raw);
+    return true;
+}
+
+bool ReadExactInternal(int fd, void* data, size_t size, std::string& error) {
+    auto* bytes = static_cast<char*>(data);
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t count = read(fd, bytes + done, size - done);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            error = count == 0 ? "IPC peer closed the connection"
+                               : std::string("IPC read failed: ") + strerror(errno);
+            return false;
+        }
+        done += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+}  // namespace
+
+std::string EncodeRequest(const Request& request) {
+    if (request.package_name.size() > kMaxPackageBytes) return {};
+    std::string out;
+    out.reserve(24 + request.package_name.size());
+    AppendU32(out, kIpcMagic);
+    AppendU32(out, kIpcVersion);
+    AppendU32(out, static_cast<uint32_t>(request.type));
+    AppendI32(out, request.uid);
+    AppendI32(out, request.pid);
+    AppendU32(out, static_cast<uint32_t>(request.package_name.size()));
+    out.append(request.package_name);
+    return out;
+}
+
+bool DecodeRequest(const std::string& payload, Request& out, std::string& error) {
+    size_t offset = 0;
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint32_t type = 0;
+    uint32_t package_length = 0;
+    if (!ReadU32(payload.data(), payload.size(), offset, magic) ||
+        !ReadU32(payload.data(), payload.size(), offset, version) ||
+        !ReadU32(payload.data(), payload.size(), offset, type) ||
+        !ReadI32(payload.data(), payload.size(), offset, out.uid) ||
+        !ReadI32(payload.data(), payload.size(), offset, out.pid) ||
+        !ReadU32(payload.data(), payload.size(), offset, package_length)) {
+        error = "truncated IPC request";
+        return false;
+    }
+    if (magic != kIpcMagic || version != kIpcVersion) {
+        error = "unsupported IPC magic/version";
+        return false;
+    }
+    if (type != static_cast<uint32_t>(RequestType::kGetNamespace) &&
+        type != static_cast<uint32_t>(RequestType::kPing)) {
+        error = "unknown IPC request type";
+        return false;
+    }
+    if (package_length > kMaxPackageBytes ||
+        payload.size() - offset != package_length) {
+        error = "invalid package field length";
+        return false;
+    }
+    out.type = static_cast<RequestType>(type);
+    out.package_name.assign(payload, offset, package_length);
+    return true;
+}
+
+
+bool SendRequest(int socket_fd, const Request& request, std::string& error) {
+    const std::string payload = EncodeRequest(request);
+    if (payload.empty()) {
+        error = "invalid IPC request";
+        return false;
+    }
+    std::string framed;
+    framed.reserve(4 + payload.size());
+    AppendU32(framed, static_cast<uint32_t>(payload.size()));
+    framed.append(payload);
+    return WriteExact(socket_fd, framed.data(), framed.size(), error);
+}
+
+bool ReceiveRequest(int socket_fd, Request& out, std::string& error) {
+    unsigned char length_bytes[4] {};
+    if (!ReadExact(socket_fd, length_bytes, sizeof(length_bytes), error)) return false;
+    const uint32_t length = static_cast<uint32_t>(length_bytes[0]) |
+                            (static_cast<uint32_t>(length_bytes[1]) << 8) |
+                            (static_cast<uint32_t>(length_bytes[2]) << 16) |
+                            (static_cast<uint32_t>(length_bytes[3]) << 24);
+    if (length == 0 || length > 4096) {
+        error = "invalid IPC request frame length";
+        return false;
+    }
+    std::string payload(length, '\0');
+    if (!ReadExact(socket_fd, payload.data(), payload.size(), error)) return false;
+    return DecodeRequest(payload, out, error);
+}
+
+std::string EncodeResponse(IpcStatus status, const std::string& space_id) {
+    if (space_id.size() > kMaxSpaceIdBytes) return {};
+    std::string out;
+    out.reserve(12 + space_id.size());
+    AppendU32(out, kIpcMagic);
+    AppendU32(out, static_cast<uint32_t>(status));
+    AppendU32(out, static_cast<uint32_t>(space_id.size()));
+    out.append(space_id);
+    return out;
+}
+
+bool DecodeResponse(const std::string& payload, IpcStatus& status,
+                    std::string& space_id, std::string& error) {
+    size_t offset = 0;
+    uint32_t magic = 0;
+    uint32_t raw_status = 0;
+    uint32_t length = 0;
+    if (!ReadU32(payload.data(), payload.size(), offset, magic) ||
+        !ReadU32(payload.data(), payload.size(), offset, raw_status) ||
+        !ReadU32(payload.data(), payload.size(), offset, length)) {
+        error = "truncated IPC response";
+        return false;
+    }
+    if (magic != kIpcMagic || raw_status > static_cast<uint32_t>(IpcStatus::kUnauthorized)) {
+        error = "invalid IPC response";
+        return false;
+    }
+    if (length > kMaxSpaceIdBytes || payload.size() - offset != length) {
+        error = "invalid response space id";
+        return false;
+    }
+    status = static_cast<IpcStatus>(raw_status);
+    space_id.assign(payload, offset, length);
+    return true;
+}
+
+bool ReadExact(int fd, void* data, size_t size, std::string& error) {
+    return ReadExactInternal(fd, data, size, error);
+}
+
+bool WriteExact(int fd, const void* data, size_t size, std::string& error) {
+    const auto* bytes = static_cast<const char*>(data);
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t count = write(fd, bytes + done, size - done);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            error = std::string("IPC write failed: ") + strerror(errno);
+            return false;
+        }
+        done += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+bool SendResponseWithFd(int socket_fd, const std::string& payload, int passing_fd,
+                        std::string& error) {
+    if (payload.size() > 1024) {
+        error = "IPC response too large";
+        return false;
+    }
+    struct iovec iov {};
+    iov.iov_base = const_cast<char*>(payload.data());
+    iov.iov_len = payload.size();
+    struct msghdr message {};
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] {};
+    if (passing_fd >= 0) {
+        message.msg_control = control;
+        message.msg_controllen = sizeof(control);
+        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cmsg), &passing_fd, sizeof(int));
+    }
+    ssize_t count;
+    do {
+        count = sendmsg(socket_fd, &message, MSG_NOSIGNAL);
+    } while (count < 0 && errno == EINTR);
+    if (count != static_cast<ssize_t>(payload.size())) {
+        error = std::string("IPC sendmsg failed: ") + strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+bool ReceiveResponseWithFd(int socket_fd, IpcStatus& status, std::string& space_id,
+                           int& received_fd, std::string& error) {
+    received_fd = -1;
+    char buffer[512] {};
+    struct iovec iov {};
+    iov.iov_base = buffer;
+    iov.iov_len = sizeof(buffer);
+    struct msghdr message {};
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] {};
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+
+    ssize_t count;
+    do {
+        count = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC);
+    } while (count < 0 && errno == EINTR);
+    if (count <= 0) {
+        error = count == 0 ? "IPC peer closed the connection"
+                           : std::string("IPC recvmsg failed: ") + strerror(errno);
+        return false;
+    }
+    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message); cmsg != nullptr;
+         cmsg = CMSG_NXTHDR(&message, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+            cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
+            break;
+        }
+    }
+    std::string payload(buffer, static_cast<size_t>(count));
+    if (payload.size() < 12) {
+        char rest[12] {};
+        std::string read_error;
+        if (!ReadExactInternal(socket_fd, rest, 12 - payload.size(), read_error)) {
+            error = read_error;
+            if (received_fd >= 0) close(received_fd);
+            received_fd = -1;
+            return false;
+        }
+        payload.append(rest, 12 - payload.size());
+    }
+    size_t offset = 8;
+    uint32_t length = 0;
+    if (!ReadU32(payload.data(), payload.size(), offset, length) ||
+        length > kMaxSpaceIdBytes) {
+        error = "invalid IPC response length";
+        if (received_fd >= 0) close(received_fd);
+        received_fd = -1;
+        return false;
+    }
+    if (payload.size() < 12 + length) {
+        std::vector<char> rest(12 + length - payload.size());
+        std::string read_error;
+        if (!ReadExactInternal(socket_fd, rest.data(), rest.size(), read_error)) {
+            error = read_error;
+            if (received_fd >= 0) close(received_fd);
+            received_fd = -1;
+            return false;
+        }
+        payload.append(rest.data(), rest.size());
+    }
+    if (payload.size() != 12 + length) {
+        error = "unexpected IPC response size";
+        if (received_fd >= 0) close(received_fd);
+        received_fd = -1;
+        return false;
+    }
+    if (!DecodeResponse(payload, status, space_id, error)) {
+        if (received_fd >= 0) close(received_fd);
+        received_fd = -1;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace nsmount

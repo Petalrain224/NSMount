@@ -60,7 +60,9 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/nsmount-release.jks"
           echo "NSMOUNT_KEYSTORE=$RUNNER_TEMP/nsmount-release.jks" >> "$GITHUB_ENV"
       - name: Build manager APK
-        run: ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee gradle.log
+        run: |
+          set -o pipefail
+          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee gradle.log
       - name: Show Gradle diagnostics
         if: failure()
         run: |

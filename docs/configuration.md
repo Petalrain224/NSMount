@@ -33,12 +33,18 @@ Options:
 | `access=app` | all | copy the requesting app's data-dir UID/GID/context and apply recursively |
 | `uid=N` / `gid=N` | all | explicit ownership override |
 | `mode=OCTAL` | all | explicit permission override |
-| `context=auto` / `context=app` | all | copy first mapped app's SELinux context |
+| `context=auto` / `context=app` | all | copy the requesting app's SELinux context |
 | `context=u:object_r:...` | all | explicit SELinux context |
 
-Changing `mounts.conf` changes the holder's configuration signature. The next
-namespace request rebuilds that space's holder. Running target apps must be
-force-stopped to enter the rebuilt namespace.
+Holders are keyed by `(space-id, package, uid)`. A holder first joins the
+requesting app's mount namespace (passed with `SCM_RIGHTS` from
+`preAppSpecialize`), then unshares a private clone before applying the mount
+rules. `access=app` and `context=auto|app` therefore use the requesting app's
+own data directory and view.
+
+Changing `mounts.conf` changes the holder configuration signature. The next
+namespace request retires every holder for that space. Running target apps must
+be force-stopped to enter a rebuilt namespace.
 
 ## Security boundaries
 
@@ -47,5 +53,10 @@ force-stopped to enter the rebuilt namespace.
 - An app must be mapped in `apps.conf` before any namespace FD is returned.
 - The app process does not read `apps.conf`; the root daemon is the only
   authority. Unmapped apps receive `kNotFound` and no namespace FD.
-- All mounts are performed after `unshare(CLONE_NEWNS)` and
-  `mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)` in the holder.
+- The daemon never accepts arbitrary commands or paths from an app. It resolves
+  the package against `apps.conf` before returning a namespace FD.
+- The holder joins the requester's namespace FD, then performs all mounts after
+  `unshare(CLONE_NEWNS)` and
+  `mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)`.
+- Bind mounts are verified with source/target `st_dev` and `st_ino`; a mismatch
+  fails the holder instead of silently exposing the wrong directory.

@@ -10,6 +10,7 @@
 // the held mount namespace FD and enter it during preAppSpecialize.
 #include <android/log.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <sched.h>
 #include <stddef.h>
@@ -136,11 +137,25 @@ public:
         request.gid = static_cast<int32_t>(args->gid);
         request.package_name = package;
         request.app_data_dir = data_dir;
-        if (!nsmount::SendRequest(companion, request, error)) {
+
+        // Clone the namespace topology that this process currently sees. A
+        // daemon-side holder created from the daemon's own namespace can see a
+        // different /data/user/0 layout than the app (Android gives each app a
+        // private app-data mount tree). Passing this FD lets the holder build
+        // the space from the requester's actual view, so configured sources and
+        // targets resolve to the same dentries the app will use after setns.
+        const int app_mount_ns = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
+        if (app_mount_ns < 0) {
+            Log(ANDROID_LOG_WARN, "cannot open current mount namespace for " + package +
+                                      ": " + strerror(errno));
+        }
+        if (!nsmount::SendRequestWithFd(companion, request, app_mount_ns, error)) {
+            if (app_mount_ns >= 0) close(app_mount_ns);
             Log(ANDROID_LOG_WARN, "cannot request namespace for " + package + ": " + error);
             close(companion);
             return;
         }
+        if (app_mount_ns >= 0) close(app_mount_ns);
 
         nsmount::IpcStatus status = nsmount::IpcStatus::kError;
         std::string returned_space;
@@ -202,7 +217,8 @@ void CompanionHandler(int client) {
 
     nsmount::Request request;
     std::string error;
-    if (!nsmount::ReceiveRequest(client, request, error)) {
+    int app_mount_ns = -1;
+    if (!nsmount::ReceiveRequestWithFd(client, request, app_mount_ns, error)) {
         SendErrorResponse(client, nsmount::IpcStatus::kBadRequest);
         close(client);
         return;
@@ -211,6 +227,7 @@ void CompanionHandler(int client) {
         !nsmount::IsValidPackageName(request.package_name)) {
         Log(ANDROID_LOG_WARN, "companion received bad namespace request");
         SendErrorResponse(client, nsmount::IpcStatus::kBadRequest);
+        if (app_mount_ns >= 0) close(app_mount_ns);
         close(client);
         return;
     }
@@ -223,16 +240,19 @@ void CompanionHandler(int client) {
     if (daemon < 0) {
         Log(ANDROID_LOG_ERROR, "companion cannot connect daemon: " + std::string(strerror(errno)));
         SendErrorResponse(client, nsmount::IpcStatus::kError);
+        if (app_mount_ns >= 0) close(app_mount_ns);
         close(client);
         return;
     }
-    if (!nsmount::SendRequest(daemon, request, error)) {
+    if (!nsmount::SendRequestWithFd(daemon, request, app_mount_ns, error)) {
         Log(ANDROID_LOG_ERROR, "companion cannot send daemon request: " + error);
         SendErrorResponse(client, nsmount::IpcStatus::kError);
+        if (app_mount_ns >= 0) close(app_mount_ns);
         close(daemon);
         close(client);
         return;
     }
+    if (app_mount_ns >= 0) close(app_mount_ns);
 
     nsmount::IpcStatus status = nsmount::IpcStatus::kError;
     std::string space;

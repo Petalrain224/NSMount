@@ -52,6 +52,24 @@ void LogErrno(const std::string& what) {
     std::fprintf(stderr, "nsmount-daemon: %s: %s\n", what.c_str(), strerror(errno));
 }
 
+class ScopedFd {
+public:
+    ScopedFd() = default;
+    explicit ScopedFd(int fd) : fd_(fd) {}
+    ~ScopedFd() { Reset(); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+
+    int get() const { return fd_; }
+    void Reset(int fd = -1) {
+        if (fd_ >= 0) close(fd_);
+        fd_ = fd;
+    }
+
+private:
+    int fd_ = -1;
+};
+
 }  // namespace
 
 DaemonServer::DaemonServer(DaemonServerConfig config, NamespaceManager& manager)
@@ -177,11 +195,13 @@ bool DaemonServer::HandleClient(int client_fd) {
 
     Request request;
     std::string error;
-    if (!ReceiveRequest(client_fd, request, error)) {
+    int request_mount_ns_fd = -1;
+    if (!ReceiveRequestWithFd(client_fd, request, request_mount_ns_fd, error)) {
         SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kBadRequest, ""), -1, error);
         std::fprintf(stderr, "nsmount-daemon: invalid request: %s\n", error.c_str());
         return false;
     }
+    ScopedFd app_mount_ns(request_mount_ns_fd);
 
     if (request.type == RequestType::kPing) {
         if (!SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kOk, ""), -1, error)) {
@@ -199,9 +219,11 @@ bool DaemonServer::HandleClient(int client_fd) {
     }
 
     std::fprintf(stderr,
-                 "nsmount-daemon: namespace request uid=%d pid=%d package=%s data_dir=%s\n",
+                 "nsmount-daemon: namespace request uid=%d pid=%d package=%s data_dir=%s "
+                 "app_mount_ns=%s\n",
                  static_cast<int>(request.uid), static_cast<int>(request.pid),
-                 request.package_name.c_str(), request.app_data_dir.c_str());
+                 request.package_name.c_str(), request.app_data_dir.c_str(),
+                 app_mount_ns.get() >= 0 ? "yes" : "no");
 
     std::string space_id;
     bool found = false;
@@ -227,7 +249,8 @@ bool DaemonServer::HandleClient(int client_fd) {
     access_hint.package_name = request.package_name;
     access_hint.app_data_dir = request.app_data_dir;
     int namespace_fd = -1;
-    if (!manager_.GetNamespace(space_id, access_hint, namespace_fd, error)) {
+    if (!manager_.GetNamespace(space_id, access_hint, app_mount_ns.get(), namespace_fd,
+                               error)) {
         SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kError, ""), -1, error);
         std::fprintf(stderr, "nsmount-daemon: cannot prepare space %s: %s\n",
                      space_id.c_str(), error.c_str());

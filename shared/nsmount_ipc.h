@@ -60,10 +60,16 @@ bool ReadExact(int fd, void* data, size_t size, std::string& error);
 bool WriteExact(int fd, const void* data, size_t size, std::string& error);
 
 // Length-prefixed request framing. Requests use a 4-byte little-endian payload
-// length followed by the EncodeRequest() payload; responses are sent as a single
-// stream payload by SendResponseWithFd() so an SCM_RIGHTS FD stays attached.
+// length followed by the EncodeRequest() payload. The WithFd variants attach at
+// most one SCM_RIGHTS FD (the requester's mount namespace FD). The plain
+// wrappers are equivalent to passing -1 and are kept for ping/test callers.
 bool SendRequest(int socket_fd, const Request& request, std::string& error);
 bool ReceiveRequest(int socket_fd, Request& out, std::string& error);
+bool SendRequestWithFd(int socket_fd, const Request& request, int passing_fd,
+                       std::string& error);
+// On success, received_fd is -1 when no FD was attached. The caller owns it.
+bool ReceiveRequestWithFd(int socket_fd, Request& out, int& received_fd,
+                          std::string& error);
 
 // Sends a response and optionally attaches one FD. The payload is encoded with
 // EncodeResponse().

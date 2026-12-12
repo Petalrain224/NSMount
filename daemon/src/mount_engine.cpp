@@ -117,12 +117,19 @@ bool EnsureMountTarget(const std::string& path, bool directory, std::string& err
     return false;
 }
 
+void TrimTrailingNuls(std::string& value) {
+    while (!value.empty() && value.back() == '\0') value.pop_back();
+}
+
 bool ReadSelinuxContext(const std::string& path, std::string& out) {
     char value[512] {};
     const ssize_t length = getxattr(path.c_str(), "security.selinux", value, sizeof(value));
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(value)) return false;
     out.assign(value, static_cast<size_t>(length));
-    return true;
+    // getxattr() for security.selinux commonly includes the terminating NUL
+    // in the returned length. fsetxattr() expects the label without it.
+    TrimTrailingNuls(out);
+    return !out.empty();
 }
 
 bool ApplyOneAccess(int fd, const struct stat& st, const AccessProfile& profile,
@@ -156,6 +163,7 @@ bool ApplyOneAccess(int fd, const struct stat& st, const AccessProfile& profile,
     } else if (!spec.selinux_context.empty()) {
         context = spec.selinux_context;
     }
+    TrimTrailingNuls(context);
     if (!context.empty()) {
         char existing[512] {};
         const ssize_t existing_length =
@@ -164,9 +172,7 @@ bool ApplyOneAccess(int fd, const struct stat& st, const AccessProfile& profile,
         if (existing_length > 0 &&
             static_cast<size_t>(existing_length) <= sizeof(existing)) {
             current_context.assign(existing, static_cast<size_t>(existing_length));
-            while (!current_context.empty() && current_context.back() == '\0') {
-                current_context.pop_back();
-            }
+            TrimTrailingNuls(current_context);
         }
         // Avoid a privileged xattr write when the mounted source already has
         // the requested app-file label. This is the common case for sources
@@ -243,14 +249,36 @@ bool ApplyAccessTree(const std::string& path, const AccessProfile& profile,
     return recurse(recurse, path, root_st, 0);
 }
 
-bool MountBind(const MountSpec& spec, std::string& error) {
+bool VerifyBindMount(const MountSpec& spec, const struct stat& source_st,
+                     std::string& error) {
+    struct stat target_st {};
+    if (stat(spec.target.c_str(), &target_st) != 0) {
+        error = ErrnoMessage("stat bind mount target " + spec.target);
+        return false;
+    }
+    if (source_st.st_dev != target_st.st_dev || source_st.st_ino != target_st.st_ino) {
+        std::fprintf(stderr,
+                     "nsmount-holder: bind mount identity mismatch %s -> %s "
+                     "(source dev=%llu ino=%llu, target dev=%llu ino=%llu)\n",
+                     spec.source.c_str(), spec.target.c_str(),
+                     static_cast<unsigned long long>(source_st.st_dev),
+                     static_cast<unsigned long long>(source_st.st_ino),
+                     static_cast<unsigned long long>(target_st.st_dev),
+                     static_cast<unsigned long long>(target_st.st_ino));
+        error = "bind mount did not become visible at target " + spec.target;
+        return false;
+    }
+    return true;
+}
+
+bool MountBind(const MountSpec& spec, const struct stat& source_st, std::string& error) {
     unsigned long flags = MS_BIND;
     if (spec.recursive) flags |= MS_REC;
     if (mount(spec.source.c_str(), spec.target.c_str(), nullptr, flags, nullptr) != 0) {
         error = ErrnoMessage("bind mount " + spec.source + " -> " + spec.target);
         return false;
     }
-    return true;
+    return VerifyBindMount(spec, source_st, error);
 }
 
 bool RemountReadOnly(const MountSpec& spec, std::string& error) {
@@ -458,7 +486,7 @@ bool ApplyMounts(const std::string& data_root, const std::string& space_id,
         }
         if (!EnsureMountTarget(spec.target, target_is_dir, error)) break;
 
-        bool ok = spec.type == MountType::kBind ? MountBind(spec, error)
+        bool ok = spec.type == MountType::kBind ? MountBind(spec, source_st, error)
                                                 : MountTmpfs(spec, profile, error);
         if (!ok) break;
         mounted.push_back(spec.target);

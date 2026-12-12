@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -92,12 +97,72 @@ void TestIpc() {
            "response should round-trip");
 }
 
+void TestIpcFdTransport() {
+    int sockets[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
+        Expect(false, "socketpair should succeed");
+        return;
+    }
+
+    nsmount::Request request;
+    request.type = nsmount::RequestType::kGetNamespace;
+    request.uid = 10123;
+    request.pid = 4242;
+    request.gid = 10123;
+    request.package_name = "com.example.app";
+    request.app_data_dir = "/data/user/0/com.example.app";
+
+    int source_pipe[2] = {-1, -1};
+    if (pipe2(source_pipe, O_CLOEXEC) != 0) {
+        Expect(false, "pipe2 should succeed");
+        close(sockets[0]);
+        close(sockets[1]);
+        return;
+    }
+
+    std::string error;
+    Expect(nsmount::SendRequestWithFd(sockets[0], request, source_pipe[0], error),
+           "request with FD should send");
+    nsmount::Request received;
+    int received_fd = -1;
+    Expect(nsmount::ReceiveRequestWithFd(sockets[1], received, received_fd, error),
+           "request with FD should receive");
+    Expect(received_fd >= 0, "request receiver should obtain the attached FD");
+    Expect(received.package_name == request.package_name &&
+               received.type == request.type && received.uid == request.uid,
+           "received request with FD should keep its payload");
+
+    struct stat source_st {};
+    struct stat received_st {};
+    Expect(received_fd >= 0 && fstat(source_pipe[0], &source_st) == 0 &&
+               fstat(received_fd, &received_st) == 0 &&
+               source_st.st_dev == received_st.st_dev &&
+               source_st.st_ino == received_st.st_ino,
+           "received FD should identify the original pipe");
+
+    error.clear();
+    Expect(nsmount::SendRequest(sockets[0], request, error),
+           "request without FD should send");
+    nsmount::Request received_plain;
+    int plain_fd = -1;
+    Expect(nsmount::ReceiveRequestWithFd(sockets[1], received_plain, plain_fd, error),
+           "request without FD should receive");
+    Expect(plain_fd == -1, "plain request must not manufacture an FD");
+
+    if (received_fd >= 0) close(received_fd);
+    close(source_pipe[0]);
+    close(source_pipe[1]);
+    close(sockets[0]);
+    close(sockets[1]);
+}
+
 }  // namespace
 
 int main() {
     TestAppsConf();
     TestMountsConf();
     TestIpc();
+    TestIpcFdTransport();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

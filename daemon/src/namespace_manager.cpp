@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -114,12 +115,12 @@ bool CreateOrValidateFile(const std::string& directory, const std::string& name,
     return true;
 }
 
-void CloseExtraFds(int keep_a, int keep_b) {
+void CloseExtraFds(int keep_a, int keep_b, int keep_c) {
     const long max_fd = sysconf(_SC_OPEN_MAX);
     const long limit = max_fd > 0 && max_fd < 65536 ? max_fd : 65536;
     for (long fd = 3; fd < limit; ++fd) {
         const int raw = static_cast<int>(fd);
-        if (raw != keep_a && raw != keep_b) close(raw);
+        if (raw != keep_a && raw != keep_b && raw != keep_c) close(raw);
     }
 }
 
@@ -128,6 +129,11 @@ uint64_t NamespaceInode(pid_t pid) {
     const std::string path = "/proc/" + std::to_string(pid) + "/ns/mnt";
     if (stat(path.c_str(), &st) != 0) return 0;
     return static_cast<uint64_t>(st.st_ino);
+}
+
+std::string FormatHolderKey(const std::string& space_id, const std::string& package_name,
+                            int32_t uid) {
+    return space_id + "\x1f" + package_name + "\x1f" + std::to_string(uid);
 }
 
 bool ReadHolderStatus(int fd, int timeout_ms, std::string& error) {
@@ -239,8 +245,20 @@ bool NamespaceManager::HolderAlive(const Holder& holder) {
     return false;
 }
 
-void NamespaceManager::RetireHolder(const std::string& space_id) {
-    auto it = holders_.find(space_id);
+std::string NamespaceManager::HolderKey(const std::string& space_id,
+                                         const AppAccessHint& access_hint) {
+    return FormatHolderKey(space_id, access_hint.package_name, access_hint.uid);
+}
+
+uint64_t NamespaceManager::AppNamespaceInode(int app_mount_ns_fd) {
+    if (app_mount_ns_fd < 0) return 0;
+    struct stat st {};
+    if (fstat(app_mount_ns_fd, &st) != 0) return 0;
+    return static_cast<uint64_t>(st.st_ino);
+}
+
+void NamespaceManager::RetireHolder(const std::string& holder_key) {
+    auto it = holders_.find(holder_key);
     if (it == holders_.end()) return;
     Holder holder = it->second;
     holders_.erase(it);
@@ -260,9 +278,20 @@ void NamespaceManager::RetireHolder(const std::string& space_id) {
     while (waitpid(holder.pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
+void NamespaceManager::RetireHoldersForSpace(const std::string& space_id) {
+    std::vector<std::string> keys;
+    for (const auto& pair : holders_) {
+        if (pair.second.space_id == space_id) keys.push_back(pair.first);
+    }
+    for (const auto& key : keys) RetireHolder(key);
+}
+
 bool NamespaceManager::StartHolder(const std::string& space_id,
                                    const ConfigSignature& signature,
                                    const AppAccessHint& access_hint,
+                                   int app_mount_ns_fd,
+                                   uint64_t app_namespace_inode,
+                                   std::string& out_holder_key,
                                    std::string& error) {
     const std::string config_path =
         config_.data_root + "/spaces/" + space_id + "/mounts.conf";
@@ -295,10 +324,11 @@ bool NamespaceManager::StartHolder(const std::string& space_id,
         return false;
     }
     if (pid == 0) {
-        // Keep exactly two private descriptors: the status write end and the
-        // lifecycle read end. The descriptors are not assumed to be any
-        // particular number; every other inherited daemon descriptor is
-        // closed so a dead daemon cannot keep its listening socket alive.
+        // Keep the status write end, lifecycle read end, and (when supplied)
+        // the requesting app's mount-namespace FD. The descriptors are not
+        // assumed to be any particular number; every other inherited daemon
+        // descriptor is closed so a dead daemon cannot keep its listening
+        // socket alive.
         int status_fd = status_pipe[1];
         int lifecycle_fd = lifecycle_pipe[0];
         close(status_pipe[0]);
@@ -317,14 +347,35 @@ bool NamespaceManager::StartHolder(const std::string& space_id,
                 lifecycle_fd = moved;
             }
         }
-        CloseExtraFds(status_fd, lifecycle_fd);
+        CloseExtraFds(status_fd, lifecycle_fd, app_mount_ns_fd);
 
         prctl(PR_SET_NAME, "nsmount-holder", 0, 0, 0);
         prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
         if (getppid() == 1) _exit(1);
 
         std::string holder_error;
-        bool ok = InitializePrivateNamespace(holder_error);
+        bool ok = true;
+        if (app_mount_ns_fd >= 0) {
+            // Enter the requesting app's current mount view first. unshare()
+            // then clones that view instead of the daemon's long-lived mount
+            // tree. The app keeps its original namespace; only this holder
+            // gets the modified clone.
+            if (setns(app_mount_ns_fd, CLONE_NEWNS) != 0) {
+                holder_error = ErrnoMessage("setns requesting app mount namespace");
+                ok = false;
+            } else {
+                std::fprintf(stderr,
+                             "nsmount-holder: cloned requester mount namespace for %s\n",
+                             access_hint.package_name.c_str());
+            }
+            close(app_mount_ns_fd);
+        } else {
+            std::fprintf(stderr,
+                         "nsmount-holder: requester mount namespace unavailable; "
+                         "using daemon view for %s\n",
+                         access_hint.package_name.c_str());
+        }
+        if (ok) ok = InitializePrivateNamespace(holder_error);
         if (ok) {
             ok = ApplyMounts(config_.data_root, space_id, specs, access_hint, holder_error);
         }
@@ -360,6 +411,10 @@ bool NamespaceManager::StartHolder(const std::string& space_id,
     holder.lifecycle_write_fd = lifecycle_pipe[1];
     holder.signature = signature;
     holder.namespace_inode = NamespaceInode(pid);
+    holder.space_id = space_id;
+    holder.package_name = access_hint.package_name;
+    holder.uid = access_hint.uid;
+    holder.app_namespace_inode = app_namespace_inode;
     if (holder.namespace_inode == 0) {
         close(lifecycle_pipe[1]);
         kill(pid, SIGTERM);
@@ -368,33 +423,63 @@ bool NamespaceManager::StartHolder(const std::string& space_id,
         error = "cannot inspect namespace holder for space '" + space_id + "'";
         return false;
     }
-    holders_[space_id] = holder;
+    out_holder_key = HolderKey(space_id, access_hint);
+    holders_[out_holder_key] = holder;
     return true;
 }
 
 bool NamespaceManager::EnsureHolder(const std::string& space_id,
                                     const AppAccessHint& access_hint,
+                                    int app_mount_ns_fd,
+                                    uint64_t app_namespace_inode,
+                                    std::string& out_holder_key,
                                     std::string& error) {
     ConfigSignature signature;
     if (!StatMountsConfig(space_id, signature, error)) return false;
-    auto it = holders_.find(space_id);
+    out_holder_key = HolderKey(space_id, access_hint);
+    auto it = holders_.find(out_holder_key);
     if (it != holders_.end()) {
-        if (it->second.signature == signature && HolderAlive(it->second)) return true;
-        RetireHolder(space_id);
+        const bool same_app_namespace =
+            app_namespace_inode == 0 || it->second.app_namespace_inode == 0 ||
+            it->second.app_namespace_inode == app_namespace_inode;
+        if (it->second.signature == signature && same_app_namespace &&
+            HolderAlive(it->second)) {
+            return true;
+        }
+        RetireHolder(out_holder_key);
     }
-    return StartHolder(space_id, signature, access_hint, error);
+    // A mounts.conf change invalidates every app-specific holder for this
+    // space, not just the holder owned by the current requester. Collect the
+    // keys first: RetireHolder() erases from holders_ and must not run while a
+    // range-for iterator into the same map is alive.
+    bool has_stale_holder = false;
+    for (const auto& pair : holders_) {
+        if (pair.second.space_id == space_id && pair.second.signature != signature) {
+            has_stale_holder = true;
+            break;
+        }
+    }
+    if (has_stale_holder) RetireHoldersForSpace(space_id);
+    return StartHolder(space_id, signature, access_hint, app_mount_ns_fd,
+                       app_namespace_inode, out_holder_key, error);
 }
 
 bool NamespaceManager::GetNamespace(const std::string& space_id,
                                     const AppAccessHint& access_hint,
-                                    int& out_fd, std::string& error) {
+                                    int app_mount_ns_fd, int& out_fd,
+                                    std::string& error) {
     out_fd = -1;
     if (!IsValidSpaceId(space_id)) {
         error = "invalid space id";
         return false;
     }
-    if (!EnsureHolder(space_id, access_hint, error)) return false;
-    auto it = holders_.find(space_id);
+    const uint64_t app_namespace_inode = AppNamespaceInode(app_mount_ns_fd);
+    std::string holder_key;
+    if (!EnsureHolder(space_id, access_hint, app_mount_ns_fd, app_namespace_inode,
+                      holder_key, error)) {
+        return false;
+    }
+    auto it = holders_.find(holder_key);
     if (it == holders_.end()) {
         error = "namespace holder disappeared";
         return false;
@@ -403,7 +488,7 @@ bool NamespaceManager::GetNamespace(const std::string& space_id,
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         error = ErrnoMessage("open held mount namespace");
-        RetireHolder(space_id);
+        RetireHolder(holder_key);
         return false;
     }
     struct stat st {};
@@ -411,7 +496,7 @@ bool NamespaceManager::GetNamespace(const std::string& space_id,
         static_cast<uint64_t>(st.st_ino) != it->second.namespace_inode) {
         close(fd);
         error = "namespace holder identity changed unexpectedly";
-        RetireHolder(space_id);
+        RetireHolder(holder_key);
         return false;
     }
     out_fd = fd;
@@ -419,10 +504,10 @@ bool NamespaceManager::GetNamespace(const std::string& space_id,
 }
 
 void NamespaceManager::Shutdown() {
-    std::vector<std::string> spaces;
-    spaces.reserve(holders_.size());
-    for (const auto& pair : holders_) spaces.push_back(pair.first);
-    for (const auto& space : spaces) RetireHolder(space);
+    std::vector<std::string> holder_keys;
+    holder_keys.reserve(holders_.size());
+    for (const auto& pair : holders_) holder_keys.push_back(pair.first);
+    for (const auto& key : holder_keys) RetireHolder(key);
 }
 
 }  // namespace nsmount

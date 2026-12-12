@@ -54,6 +54,37 @@ bool ReadExactInternal(int fd, void* data, size_t size, std::string& error) {
     return true;
 }
 
+int ExtractReceivedFd(struct msghdr& message) {
+    int received_fd = -1;
+    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message); cmsg != nullptr;
+         cmsg = CMSG_NXTHDR(&message, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+            cmsg->cmsg_len < CMSG_LEN(0)) {
+            continue;
+        }
+        const size_t data_length = cmsg->cmsg_len - CMSG_LEN(0);
+        const unsigned char* data =
+            reinterpret_cast<const unsigned char*>(CMSG_DATA(cmsg));
+        for (size_t offset = 0; offset + sizeof(int) <= data_length;
+             offset += sizeof(int)) {
+            int fd = -1;
+            memcpy(&fd, data + offset, sizeof(fd));
+            if (received_fd < 0) {
+                received_fd = fd;
+            } else {
+                // Senders in this protocol attach at most one FD. Close any
+                // unexpected extras rather than leaking them.
+                close(fd);
+            }
+        }
+    }
+    if ((message.msg_flags & MSG_CTRUNC) != 0) {
+        if (received_fd >= 0) close(received_fd);
+        return -2;
+    }
+    return received_fd;
+}
+
 }  // namespace
 
 std::string EncodeRequest(const Request& request) {
@@ -124,7 +155,8 @@ bool DecodeRequest(const std::string& payload, Request& out, std::string& error)
 }
 
 
-bool SendRequest(int socket_fd, const Request& request, std::string& error) {
+bool SendRequestWithFd(int socket_fd, const Request& request, int passing_fd,
+                       std::string& error) {
     const std::string payload = EncodeRequest(request);
     if (payload.empty()) {
         error = "invalid IPC request";
@@ -134,23 +166,146 @@ bool SendRequest(int socket_fd, const Request& request, std::string& error) {
     framed.reserve(4 + payload.size());
     AppendU32(framed, static_cast<uint32_t>(payload.size()));
     framed.append(payload);
-    return WriteExact(socket_fd, framed.data(), framed.size(), error);
+
+    struct iovec iov {};
+    iov.iov_base = framed.data();
+    iov.iov_len = framed.size();
+    struct msghdr message {};
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] {};
+    if (passing_fd >= 0) {
+        message.msg_control = control;
+        message.msg_controllen = sizeof(control);
+        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cmsg), &passing_fd, sizeof(int));
+    }
+    size_t sent = 0;
+    bool fd_sent = false;
+    while (sent < framed.size()) {
+        iov.iov_base = framed.data() + sent;
+        iov.iov_len = framed.size() - sent;
+        message.msg_iov = &iov;
+        message.msg_iovlen = 1;
+        if (passing_fd >= 0 && !fd_sent) {
+            message.msg_control = control;
+            message.msg_controllen = sizeof(control);
+            struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cmsg), &passing_fd, sizeof(int));
+        } else {
+            message.msg_control = nullptr;
+            message.msg_controllen = 0;
+        }
+        ssize_t count = 0;
+        do {
+            count = sendmsg(socket_fd, &message, MSG_NOSIGNAL);
+        } while (count < 0 && errno == EINTR);
+        if (count <= 0) {
+            error = std::string("IPC request sendmsg failed: ") + strerror(errno);
+            return false;
+        }
+        sent += static_cast<size_t>(count);
+        if (passing_fd >= 0) fd_sent = true;
+    }
+    return true;
 }
 
-bool ReceiveRequest(int socket_fd, Request& out, std::string& error) {
-    unsigned char length_bytes[4] {};
-    if (!ReadExact(socket_fd, length_bytes, sizeof(length_bytes), error)) return false;
+bool SendRequest(int socket_fd, const Request& request, std::string& error) {
+    return SendRequestWithFd(socket_fd, request, -1, error);
+}
+
+bool ReceiveRequestWithFd(int socket_fd, Request& out, int& received_fd,
+                          std::string& error) {
+    received_fd = -1;
+    // A request is tiny (<= 8 KiB plus its 4-byte length). sendmsg() writes the
+    // frame in one call; receive it together with SCM_RIGHTS and then complete
+    // the frame with ReadExact if the stream was split.
+    char buffer[8196] {};
+    struct iovec iov {};
+    iov.iov_base = buffer;
+    iov.iov_len = sizeof(buffer);
+    struct msghdr message {};
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] {};
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+
+    ssize_t count = 0;
+    do {
+        count = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC);
+    } while (count < 0 && errno == EINTR);
+    if (count <= 0) {
+        error = count == 0 ? "IPC peer closed the connection"
+                           : std::string("IPC request recvmsg failed: ") + strerror(errno);
+        return false;
+    }
+    received_fd = ExtractReceivedFd(message);
+    if (received_fd == -2) {
+        received_fd = -1;
+        error = "IPC request control data was truncated";
+        return false;
+    }
+
+    size_t received = static_cast<size_t>(count);
+    if (received < 4) {
+        std::string read_error;
+        if (!ReadExact(socket_fd, buffer + received, 4 - received, read_error)) {
+            error = read_error;
+            if (received_fd >= 0) close(received_fd);
+            received_fd = -1;
+            return false;
+        }
+        received = 4;
+    }
+    const auto* length_bytes = reinterpret_cast<const unsigned char*>(buffer);
     const uint32_t length = static_cast<uint32_t>(length_bytes[0]) |
                             (static_cast<uint32_t>(length_bytes[1]) << 8) |
                             (static_cast<uint32_t>(length_bytes[2]) << 16) |
                             (static_cast<uint32_t>(length_bytes[3]) << 24);
     if (length == 0 || length > 8192) {
         error = "invalid IPC request frame length";
+        if (received_fd >= 0) close(received_fd);
+        received_fd = -1;
         return false;
     }
-    std::string payload(length, '\0');
-    if (!ReadExact(socket_fd, payload.data(), payload.size(), error)) return false;
-    return DecodeRequest(payload, out, error);
+    const size_t frame_size = 4 + static_cast<size_t>(length);
+    if (received < frame_size) {
+        std::string read_error;
+        if (!ReadExact(socket_fd, buffer + received, frame_size - received, read_error)) {
+            error = read_error;
+            if (received_fd >= 0) close(received_fd);
+            received_fd = -1;
+            return false;
+        }
+        received = frame_size;
+    }
+    if (received != frame_size) {
+        error = "unexpected IPC request frame size";
+        if (received_fd >= 0) close(received_fd);
+        received_fd = -1;
+        return false;
+    }
+    const std::string payload(buffer + 4, length);
+    if (!DecodeRequest(payload, out, error)) {
+        if (received_fd >= 0) close(received_fd);
+        received_fd = -1;
+        return false;
+    }
+    return true;
+}
+
+bool ReceiveRequest(int socket_fd, Request& out, std::string& error) {
+    int received_fd = -1;
+    if (!ReceiveRequestWithFd(socket_fd, out, received_fd, error)) return false;
+    if (received_fd >= 0) close(received_fd);
+    return true;
 }
 
 std::string EncodeResponse(IpcStatus status, const std::string& space_id) {
@@ -230,13 +385,35 @@ bool SendResponseWithFd(int socket_fd, const std::string& payload, int passing_f
         cmsg->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(cmsg), &passing_fd, sizeof(int));
     }
-    ssize_t count;
-    do {
-        count = sendmsg(socket_fd, &message, MSG_NOSIGNAL);
-    } while (count < 0 && errno == EINTR);
-    if (count != static_cast<ssize_t>(payload.size())) {
-        error = std::string("IPC sendmsg failed: ") + strerror(errno);
-        return false;
+    size_t sent = 0;
+    bool fd_sent = false;
+    while (sent < payload.size()) {
+        iov.iov_base = const_cast<char*>(payload.data() + sent);
+        iov.iov_len = payload.size() - sent;
+        message.msg_iov = &iov;
+        message.msg_iovlen = 1;
+        if (passing_fd >= 0 && !fd_sent) {
+            message.msg_control = control;
+            message.msg_controllen = sizeof(control);
+            struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cmsg), &passing_fd, sizeof(int));
+        } else {
+            message.msg_control = nullptr;
+            message.msg_controllen = 0;
+        }
+        ssize_t count = 0;
+        do {
+            count = sendmsg(socket_fd, &message, MSG_NOSIGNAL);
+        } while (count < 0 && errno == EINTR);
+        if (count <= 0) {
+            error = std::string("IPC sendmsg failed: ") + strerror(errno);
+            return false;
+        }
+        sent += static_cast<size_t>(count);
+        if (passing_fd >= 0) fd_sent = true;
     }
     return true;
 }
@@ -264,13 +441,11 @@ bool ReceiveResponseWithFd(int socket_fd, IpcStatus& status, std::string& space_
                            : std::string("IPC recvmsg failed: ") + strerror(errno);
         return false;
     }
-    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&message); cmsg != nullptr;
-         cmsg = CMSG_NXTHDR(&message, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
-            cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
-            break;
-        }
+    received_fd = ExtractReceivedFd(message);
+    if (received_fd == -2) {
+        received_fd = -1;
+        error = "IPC response control data was truncated";
+        return false;
     }
     std::string payload(buffer, static_cast<size_t>(count));
     if (payload.size() < 12) {

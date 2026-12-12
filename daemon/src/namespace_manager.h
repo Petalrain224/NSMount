@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Owns one persistent namespace-holder process per space.
+// Owns persistent namespace-holder processes.
 //
-// The daemon itself never calls unshare/setns. A holder process unshares a
-// private mount namespace, applies that space's mounts.conf inside it, and
-// then sleeps until the daemon (or a parent-death signal) releases it. The
-// mount namespace FD is therefore the unit handed to Zygisk.
+// The daemon still never permanently joins a mount namespace itself. A holder
+// child first joins the requesting app's current mount-namespace FD (when one
+// was supplied), then unshares a private clone and applies that space's
+// mounts.conf. Cloning the requester's view is important: Android builds an
+// app-specific app-data mount tree, so a namespace derived from the daemon's
+// own tree can contain the right-looking path names but the wrong dentries.
+//
+// Holders are keyed by space + package/UID and rebuilt when the requesting
+// app's mount namespace changes. This avoids handing one app's private data
+// view to another app that happens to share the same space.
 #ifndef NSMOUNT_NAMESPACE_MANAGER_H
 #define NSMOUNT_NAMESPACE_MANAGER_H
 
@@ -42,11 +48,14 @@ public:
                         bool& found, std::string& error);
 
     // Returns an open FD for the held mount namespace of `space_id`. The
-    // caller owns the FD. If mounts.conf changed since the holder was created,
-    // the old holder is retired and a new namespace is built. The access hint
-    // supplies the requesting app's data directory and UID/GID for access=app.
+    // caller owns the FD. app_mount_ns_fd is the requesting process's
+    // /proc/self/ns/mnt FD (or -1 if unavailable); the holder clones that
+    // namespace instead of the daemon's. If mounts.conf changed since the
+    // holder was created, the old holder is retired and a new namespace is
+    // built. The access hint supplies the requesting app's data directory and
+    // UID/GID for access=app.
     bool GetNamespace(const std::string& space_id, const AppAccessHint& access_hint,
-                      int& out_fd, std::string& error);
+                      int app_mount_ns_fd, int& out_fd, std::string& error);
 
     void Shutdown();
 
@@ -68,16 +77,27 @@ private:
         int lifecycle_write_fd = -1;
         ConfigSignature signature;
         uint64_t namespace_inode = 0;
+        std::string space_id;
+        std::string package_name;
+        int32_t uid = -1;
+        uint64_t app_namespace_inode = 0;
     };
 
+    static std::string HolderKey(const std::string& space_id,
+                                 const AppAccessHint& access_hint);
+    static uint64_t AppNamespaceInode(int app_mount_ns_fd);
     bool ReadMappings(std::vector<AppMapping>& out, std::string& error);
     bool StatMountsConfig(const std::string& space_id, ConfigSignature& out,
                           std::string& error);
     bool EnsureHolder(const std::string& space_id, const AppAccessHint& access_hint,
-                      std::string& error);
+                      int app_mount_ns_fd, uint64_t app_namespace_inode,
+                      std::string& out_holder_key, std::string& error);
     bool StartHolder(const std::string& space_id, const ConfigSignature& signature,
-                     const AppAccessHint& access_hint, std::string& error);
-    void RetireHolder(const std::string& space_id);
+                     const AppAccessHint& access_hint, int app_mount_ns_fd,
+                     uint64_t app_namespace_inode, std::string& out_holder_key,
+                     std::string& error);
+    void RetireHolder(const std::string& holder_key);
+    void RetireHoldersForSpace(const std::string& space_id);
     bool HolderAlive(const Holder& holder);
 
     NamespaceManagerConfig config_;

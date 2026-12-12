@@ -10,11 +10,11 @@ val releaseKeyAlias = System.getenv("KEY_ALIAS")
 val releaseKeyPassword = System.getenv("KRY_PASSWORD") ?: System.getenv("KEY_PASSWORD")
 
 android {
-    namespace = "com.ptr24.nsmount"
+    namespace = "dev.nsmount.manager"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.ptr24.nsmount"
+        applicationId = "dev.nsmount.manager"
         minSdk = 30
         targetSdk = 35
         versionCode = 1

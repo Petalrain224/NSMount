@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-package com.ptr24.nsmount
+package dev.nsmount.manager
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity

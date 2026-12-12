@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-package com.ptr24.nsmount
+package dev.nsmount.manager
 
 import android.content.Context
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
@@ -69,11 +68,14 @@ class NsMountRepository(private val context: Context) {
         val result = shell.run(
             """
             set -e
-            if [ -d ${shellQuote(spacesPath)} ]; then
-              for d in ${shellQuote(spacesPath)}/*; do
-                [ -d "${'$'}d" ] && basename "${'$'}d"
-              done
+            if [ ! -d ${shellQuote(spacesPath)} ]; then
+              exit 0
             fi
+            for d in ${shellQuote(spacesPath)}/*; do
+              [ -d "${'$'}d" ] || continue
+              basename "${'$'}d"
+            done
+            exit 0
             """.trimIndent()
         )
         if (!result.ok) throw IllegalStateException(result.output.ifBlank { "cannot list spaces" })
@@ -209,11 +211,13 @@ class NsMountRepository(private val context: Context) {
     private fun writeFileAtomic(path: String, content: String) {
         val parent = path.substringBeforeLast('/')
         val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val tempPrefix = shellQuote("$parent/.nsmount.tmp.")
         val result = shell.run(
             """
             set -e
+            umask 077
             mkdir -p ${shellQuote(parent)}
-            tmp="${'$'}parent.tmp.${'$'}${'$'}"
+            tmp=${tempPrefix}${'$'}${'$'}
             trap 'rm -f "${'$'}tmp"' EXIT
             printf '%s' '$encoded' | base64 -d > "${'$'}tmp"
             chown 0:0 "${'$'}tmp"

@@ -37,7 +37,7 @@ void TestAppsConf() {
            "duplicate package mapping must be rejected");
     Expect(!nsmount::ParseAppsConf("com.example.one ../escape\n", mappings, error),
            "invalid space id must be rejected");
-    Expect(!nsmount::ParseAppsConf("bad.com package\n", mappings, error),
+    Expect(!nsmount::ParseAppsConf("com.example.one work extra\n", mappings, error),
            "extra field must be rejected");
 }
 

@@ -99,8 +99,11 @@ bool EnsureMountTarget(const std::string& path, bool directory, std::string& err
             close(parent);
             return true;
         }
+        // Follow intermediate symlinks such as /data/data -> /data/user/0.
+        // The final target component is still checked with AT_SYMLINK_NOFOLLOW
+        // and is never accepted if it is itself a symlink.
         const int next = openat(parent, part.c_str(),
-                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                                O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         close(parent);
         parent = next;
         if (parent < 0) {
@@ -154,7 +157,22 @@ bool ApplyOneAccess(int fd, const struct stat& st, const AccessProfile& profile,
         context = spec.selinux_context;
     }
     if (!context.empty()) {
-        if (fsetxattr(fd, "security.selinux", context.data(), context.size(), 0) != 0 &&
+        char existing[512] {};
+        const ssize_t existing_length =
+            fgetxattr(fd, "security.selinux", existing, sizeof(existing));
+        std::string current_context;
+        if (existing_length > 0 &&
+            static_cast<size_t>(existing_length) <= sizeof(existing)) {
+            current_context.assign(existing, static_cast<size_t>(existing_length));
+            while (!current_context.empty() && current_context.back() == '\0') {
+                current_context.pop_back();
+            }
+        }
+        // Avoid a privileged xattr write when the mounted source already has
+        // the requested app-file label. This is the common case for sources
+        // and targets inside the app's own data directory.
+        if (current_context != context &&
+            fsetxattr(fd, "security.selinux", context.data(), context.size(), 0) != 0 &&
             errno != ENOTSUP && errno != EOPNOTSUPP) {
             error = ErrnoMessage("set SELinux context on mounted tree");
             return false;
@@ -294,6 +312,7 @@ bool InitializePrivateNamespace(std::string& error) {
 
 bool ResolveSpaceAccessProfile(const std::string& data_root,
                                const std::string& space_id,
+                               const AppAccessHint& access_hint,
                                AccessProfile& out, std::string& error) {
     out = AccessProfile{};
     std::string apps_text;
@@ -305,49 +324,113 @@ bool ResolveSpaceAccessProfile(const std::string& data_root,
     std::vector<AppMapping> mappings;
     if (!ParseAppsConf(apps_text, mappings, error)) return false;
     std::string package;
+    std::string first_mapped_package;
     for (const auto& mapping : mappings) {
-        if (mapping.space_id == space_id) {
+        if (mapping.space_id != space_id) continue;
+        if (first_mapped_package.empty()) first_mapped_package = mapping.package_name;
+        if (!access_hint.package_name.empty() &&
+            mapping.package_name == access_hint.package_name) {
             package = mapping.package_name;
             break;
         }
     }
+    if (package.empty()) package = first_mapped_package;
     if (package.empty()) {
         error = "access=app requires at least one package mapped to space '" + space_id + "'";
         return false;
     }
+
+    std::vector<std::string> candidates;
+    const auto add_candidate = [&](const std::string& candidate) {
+        if (candidate.empty() || !IsSafeAbsolutePath(candidate)) return;
+        if (candidate.rfind("/data/user/", 0) != 0 &&
+            candidate.rfind("/data/user_de/", 0) != 0 &&
+            candidate.rfind("/data/data/", 0) != 0) {
+            return;
+        }
+        std::string trimmed = candidate;
+        while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+        if (trimmed.size() <= std::string("/data/user/").size()) return;
+        const size_t slash = trimmed.rfind('/');
+        if (slash == std::string::npos || trimmed.substr(slash + 1) != package) return;
+        candidates.push_back(trimmed);
+    };
+
+    // The exact path reported by Zygisk is authoritative for this launch and
+    // handles devices/ROMs where the fixed /data/user/<id> scan does not.
+    add_candidate(access_hint.app_data_dir);
 
     DIR* users = opendir("/data/user");
     if (users != nullptr) {
         while (const dirent* entry = readdir(users)) {
             const std::string user = entry->d_name;
             if (user.empty() || user.find_first_not_of("0123456789") != std::string::npos) continue;
-            const std::string app_dir = "/data/user/" + user + "/" + package;
-            struct stat st {};
-            if (stat(app_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-            out.uid = st.st_uid;
-            out.gid = st.st_gid;
-            out.valid = true;
-            ReadSelinuxContext(app_dir, out.selinux_context);
-            closedir(users);
-            return true;
+            add_candidate("/data/user/" + user + "/" + package);
         }
         closedir(users);
     }
-    const std::string legacy = "/data/data/" + package;
-    struct stat st {};
-    if (stat(legacy.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+    DIR* de_users = opendir("/data/user_de");
+    if (de_users != nullptr) {
+        while (const dirent* entry = readdir(de_users)) {
+            const std::string user = entry->d_name;
+            if (user.empty() || user.find_first_not_of("0123456789") != std::string::npos) continue;
+            add_candidate("/data/user_de/" + user + "/" + package);
+        }
+        closedir(de_users);
+    }
+    add_candidate("/data/data/" + package);
+
+    for (const auto& candidate : candidates) {
+        struct stat st {};
+        if (stat(candidate.c_str(), &st) != 0) {
+            std::fprintf(stderr,
+                         "nsmount-holder: cannot stat access=app candidate %s: %s\n",
+                         candidate.c_str(), strerror(errno));
+            continue;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            std::fprintf(stderr,
+                         "nsmount-holder: access=app candidate is not a directory: %s\n",
+                         candidate.c_str());
+            continue;
+        }
         out.uid = st.st_uid;
         out.gid = st.st_gid;
         out.valid = true;
-        ReadSelinuxContext(legacy, out.selinux_context);
+        if (!ReadSelinuxContext(candidate, out.selinux_context)) {
+            std::fprintf(stderr,
+                         "nsmount-holder: cannot read SELinux context from %s: %s\n",
+                         candidate.c_str(), strerror(errno));
+        }
+        std::fprintf(stderr,
+                     "nsmount-holder: access=app profile uid=%u gid=%u from %s\n",
+                     static_cast<unsigned>(out.uid), static_cast<unsigned>(out.gid),
+                     candidate.c_str());
         return true;
     }
+
+    // Even when no data directory is visible, the UID/GID carried by the
+    // request are still authoritative enough to apply ownership changes. Keep
+    // the mount functional; context copying will be skipped if unavailable.
+    if (access_hint.uid > 0) {
+        out.uid = static_cast<uid_t>(access_hint.uid);
+        out.gid = access_hint.gid > 0 ? static_cast<gid_t>(access_hint.gid)
+                                      : static_cast<gid_t>(access_hint.uid);
+        out.valid = true;
+        std::fprintf(stderr,
+                     "nsmount-holder: access=app falling back to request uid=%d gid=%d; "
+                     "data directory context unavailable\n",
+                     access_hint.uid, access_hint.gid);
+        return true;
+    }
+
     error = "mapped package data directory not found: " + package;
     return false;
 }
 
 bool ApplyMounts(const std::string& data_root, const std::string& space_id,
-                 const std::vector<MountSpec>& specs, std::string& error) {
+                 const std::vector<MountSpec>& specs,
+                 const AppAccessHint& access_hint, std::string& error) {
     AccessProfile profile;
     bool need_profile = false;
     for (const auto& spec : specs) {
@@ -357,7 +440,8 @@ bool ApplyMounts(const std::string& data_root, const std::string& space_id,
             break;
         }
     }
-    if (need_profile && !ResolveSpaceAccessProfile(data_root, space_id, profile, error)) {
+    if (need_profile &&
+        !ResolveSpaceAccessProfile(data_root, space_id, access_hint, profile, error)) {
         return false;
     }
 

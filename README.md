@@ -52,7 +52,9 @@ tmpfs /mnt/nsmount/cache 64m nosuid nodev noexec mode=0770
 ```
 
 Paths must be absolute, contain no whitespace, may not be `/`, and may not
-contain `..`. Options may be separated by whitespace or commas.
+contain `..`. Trailing and repeated slashes are normalized. Options may be
+separated by whitespace or commas. Intermediate symlinks such as
+`/data/data` are followed, but the final target may not itself be a symlink.
 
 Supported options:
 
@@ -63,10 +65,12 @@ Supported options:
 - `uid=N`, `gid=N`, `mode=OCTAL`
 - `context=auto|app|u:object_r:...`
 
-`access=app` and `context=auto|app` resolve the first package mapped to the
-space, read that app data directory's UID/GID and `security.selinux` context,
-then **recursively modify the mounted tree**. This is explicit opt-in and high
-risk. Bind mounts do not copy ownership unless requested.
+`access=app` and `context=auto|app` use the exact `app_data_dir` reported by
+Zygisk for the requesting launch, read that directory's UID/GID and
+`security.selinux` context, then **recursively modify the mounted tree**. If the
+directory is unavailable, NSMount falls back to the request UID/GID and skips
+context copying. This is explicit opt-in and high risk. Bind mounts do not copy
+ownership unless requested.
 
 A shared space has one access profile in this version. If multiple apps with
 different UIDs share it, source permissions and explicit UID/GID/mode options

@@ -17,9 +17,11 @@ bind <source> <target> [options...]
 tmpfs <target> <size> [options...]
 ```
 
-Both source and target must be absolute safe paths. Spaces are not supported in
-paths. The daemon creates missing target directories (or a regular target file
-for a file bind) with symlink-safe component traversal.
+Both source and target must be absolute safe paths. Paths are normalized by
+removing trailing and repeated slashes. The daemon creates missing target
+directories (or a regular target file for a file bind). Intermediate symlinks
+such as `/data/data -> /data/user/0` are followed; the final target may not be a
+symlink.
 
 Options:
 
@@ -28,7 +30,7 @@ Options:
 | `ro` | all | remount the target read-only after setup |
 | `nosuid` / `nodev` / `noexec` | tmpfs | mount flags |
 | `recursive` | bind | use `MS_REC` |
-| `access=app` | all | copy first mapped app's UID/GID/context and apply recursively |
+| `access=app` | all | copy the requesting app's data-dir UID/GID/context and apply recursively |
 | `uid=N` / `gid=N` | all | explicit ownership override |
 | `mode=OCTAL` | all | explicit permission override |
 | `context=auto` / `context=app` | all | copy first mapped app's SELinux context |

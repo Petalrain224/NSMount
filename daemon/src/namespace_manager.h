@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "mount_engine.h"
 #include "nsmount_config.h"
 
 namespace nsmount {
@@ -42,8 +43,10 @@ public:
 
     // Returns an open FD for the held mount namespace of `space_id`. The
     // caller owns the FD. If mounts.conf changed since the holder was created,
-    // the old holder is retired and a new namespace is built.
-    bool GetNamespace(const std::string& space_id, int& out_fd, std::string& error);
+    // the old holder is retired and a new namespace is built. The access hint
+    // supplies the requesting app's data directory and UID/GID for access=app.
+    bool GetNamespace(const std::string& space_id, const AppAccessHint& access_hint,
+                      int& out_fd, std::string& error);
 
     void Shutdown();
 
@@ -70,9 +73,10 @@ private:
     bool ReadMappings(std::vector<AppMapping>& out, std::string& error);
     bool StatMountsConfig(const std::string& space_id, ConfigSignature& out,
                           std::string& error);
-    bool EnsureHolder(const std::string& space_id, std::string& error);
+    bool EnsureHolder(const std::string& space_id, const AppAccessHint& access_hint,
+                      std::string& error);
     bool StartHolder(const std::string& space_id, const ConfigSignature& signature,
-                     std::string& error);
+                     const AppAccessHint& access_hint, std::string& error);
     void RetireHolder(const std::string& space_id);
     bool HolderAlive(const Holder& holder);
 

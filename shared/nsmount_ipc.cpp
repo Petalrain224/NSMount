@@ -57,16 +57,22 @@ bool ReadExactInternal(int fd, void* data, size_t size, std::string& error) {
 }  // namespace
 
 std::string EncodeRequest(const Request& request) {
-    if (request.package_name.size() > kMaxPackageBytes) return {};
+    if (request.package_name.size() > kMaxPackageBytes ||
+        request.app_data_dir.size() > kMaxAppDataDirBytes) {
+        return {};
+    }
     std::string out;
-    out.reserve(24 + request.package_name.size());
+    out.reserve(36 + request.package_name.size() + request.app_data_dir.size());
     AppendU32(out, kIpcMagic);
     AppendU32(out, kIpcVersion);
     AppendU32(out, static_cast<uint32_t>(request.type));
     AppendI32(out, request.uid);
     AppendI32(out, request.pid);
+    AppendI32(out, request.gid);
     AppendU32(out, static_cast<uint32_t>(request.package_name.size()));
     out.append(request.package_name);
+    AppendU32(out, static_cast<uint32_t>(request.app_data_dir.size()));
+    out.append(request.app_data_dir);
     return out;
 }
 
@@ -76,11 +82,13 @@ bool DecodeRequest(const std::string& payload, Request& out, std::string& error)
     uint32_t version = 0;
     uint32_t type = 0;
     uint32_t package_length = 0;
+    uint32_t app_data_dir_length = 0;
     if (!ReadU32(payload.data(), payload.size(), offset, magic) ||
         !ReadU32(payload.data(), payload.size(), offset, version) ||
         !ReadU32(payload.data(), payload.size(), offset, type) ||
         !ReadI32(payload.data(), payload.size(), offset, out.uid) ||
         !ReadI32(payload.data(), payload.size(), offset, out.pid) ||
+        !ReadI32(payload.data(), payload.size(), offset, out.gid) ||
         !ReadU32(payload.data(), payload.size(), offset, package_length)) {
         error = "truncated IPC request";
         return false;
@@ -95,12 +103,23 @@ bool DecodeRequest(const std::string& payload, Request& out, std::string& error)
         return false;
     }
     if (package_length > kMaxPackageBytes ||
-        payload.size() - offset != package_length) {
+        payload.size() - offset < package_length) {
         error = "invalid package field length";
         return false;
     }
     out.type = static_cast<RequestType>(type);
     out.package_name.assign(payload, offset, package_length);
+    offset += package_length;
+    if (!ReadU32(payload.data(), payload.size(), offset, app_data_dir_length)) {
+        error = "truncated IPC request app data directory";
+        return false;
+    }
+    if (app_data_dir_length > kMaxAppDataDirBytes ||
+        payload.size() - offset != app_data_dir_length) {
+        error = "invalid app data directory field length";
+        return false;
+    }
+    out.app_data_dir.assign(payload, offset, app_data_dir_length);
     return true;
 }
 
@@ -125,7 +144,7 @@ bool ReceiveRequest(int socket_fd, Request& out, std::string& error) {
                             (static_cast<uint32_t>(length_bytes[1]) << 8) |
                             (static_cast<uint32_t>(length_bytes[2]) << 16) |
                             (static_cast<uint32_t>(length_bytes[3]) << 24);
-    if (length == 0 || length > 4096) {
+    if (length == 0 || length > 8192) {
         error = "invalid IPC request frame length";
         return false;
     }

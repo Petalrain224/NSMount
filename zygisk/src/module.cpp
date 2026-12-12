@@ -119,7 +119,8 @@ public:
 
         Log(ANDROID_LOG_INFO, "preAppSpecialize uid=" + std::to_string(uid) +
                                   " pid=" + std::to_string(getpid()) +
-                                  " package=" + package);
+                                  " package=" + package +
+                                  " data_dir=" + data_dir);
         const int companion = api_->connectCompanion();
         if (companion < 0) {
             Log(ANDROID_LOG_WARN, "cannot connect companion for " + package +
@@ -132,7 +133,9 @@ public:
         request.type = nsmount::RequestType::kGetNamespace;
         request.uid = uid;
         request.pid = static_cast<int32_t>(getpid());
+        request.gid = static_cast<int32_t>(args->gid);
         request.package_name = package;
+        request.app_data_dir = data_dir;
         if (!nsmount::SendRequest(companion, request, error)) {
             Log(ANDROID_LOG_WARN, "cannot request namespace for " + package + ": " + error);
             close(companion);

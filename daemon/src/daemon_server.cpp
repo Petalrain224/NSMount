@@ -199,9 +199,9 @@ bool DaemonServer::HandleClient(int client_fd) {
     }
 
     std::fprintf(stderr,
-                 "nsmount-daemon: namespace request uid=%d pid=%d package=%s\n",
+                 "nsmount-daemon: namespace request uid=%d pid=%d package=%s data_dir=%s\n",
                  static_cast<int>(request.uid), static_cast<int>(request.pid),
-                 request.package_name.c_str());
+                 request.package_name.c_str(), request.app_data_dir.c_str());
 
     std::string space_id;
     bool found = false;
@@ -221,8 +221,13 @@ bool DaemonServer::HandleClient(int client_fd) {
         return true;
     }
 
+    AppAccessHint access_hint;
+    access_hint.uid = request.uid;
+    access_hint.gid = request.gid;
+    access_hint.package_name = request.package_name;
+    access_hint.app_data_dir = request.app_data_dir;
     int namespace_fd = -1;
-    if (!manager_.GetNamespace(space_id, namespace_fd, error)) {
+    if (!manager_.GetNamespace(space_id, access_hint, namespace_fd, error)) {
         SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kError, ""), -1, error);
         std::fprintf(stderr, "nsmount-daemon: cannot prepare space %s: %s\n",
                      space_id.c_str(), error.c_str());

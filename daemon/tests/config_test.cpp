@@ -71,14 +71,17 @@ void TestIpc() {
     request.type = nsmount::RequestType::kGetNamespace;
     request.uid = 10123;
     request.pid = 4242;
+    request.gid = 10123;
     request.package_name = "com.example.app";
+    request.app_data_dir = "/data/user/0/com.example.app";
     const std::string encoded = nsmount::EncodeRequest(request);
     nsmount::Request decoded;
     std::string error;
     Expect(!encoded.empty() && nsmount::DecodeRequest(encoded, decoded, error),
            "request should round-trip");
     Expect(decoded.type == request.type && decoded.package_name == request.package_name &&
-               decoded.uid == request.uid && decoded.pid == request.pid,
+               decoded.uid == request.uid && decoded.pid == request.pid &&
+               decoded.gid == request.gid && decoded.app_data_dir == request.app_data_dir,
            "decoded request should match");
 
     nsmount::IpcStatus status = nsmount::IpcStatus::kError;

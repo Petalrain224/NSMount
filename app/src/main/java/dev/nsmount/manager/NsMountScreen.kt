@@ -407,7 +407,7 @@ fun NsMountScreen(repository: NsMountRepository) {
 
             SectionCard("应用映射") {
                 Text(
-                    "未映射应用不会连接 daemon，也不会创建任何 NSMount 挂载。修改映射后请强制停止目标应用再重新启动。",
+                    "映射由 root daemon 最终判定；未映射应用不会获得 namespace FD，也不会创建任何 NSMount 挂载。修改映射后请强制停止目标应用再重新启动。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

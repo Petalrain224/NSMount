@@ -67,6 +67,24 @@ bool ParseOctalMode(const std::string& value, uint32_t& out) {
     return true;
 }
 
+std::string NormalizeAbsolutePath(const std::string& value) {
+    if (value.empty() || value.front() != '/') return value;
+    std::string out;
+    out.reserve(value.size());
+    bool previous_slash = false;
+    for (char ch : value) {
+        if (ch == '/') {
+            if (!previous_slash) out.push_back(ch);
+            previous_slash = true;
+        } else {
+            out.push_back(ch);
+            previous_slash = false;
+        }
+    }
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+}
+
 bool IsValidTmpfsSize(const std::string& value) {
     if (value.empty() || value.size() > 24) return false;
     size_t digits = value.size();
@@ -317,8 +335,8 @@ bool ParseMountsConf(const std::string& text, std::vector<MountSpec>& out,
                 return false;
             }
             spec.type = MountType::kBind;
-            spec.source = fields[1];
-            spec.target = fields[2];
+            spec.source = NormalizeAbsolutePath(fields[1]);
+            spec.target = NormalizeAbsolutePath(fields[2]);
             option_start = 3;
             if (!IsSafeAbsolutePath(spec.source)) {
                 error = "mounts.conf line " + std::to_string(line_number) +
@@ -332,7 +350,7 @@ bool ParseMountsConf(const std::string& text, std::vector<MountSpec>& out,
                 return false;
             }
             spec.type = MountType::kTmpfs;
-            spec.target = fields[1];
+            spec.target = NormalizeAbsolutePath(fields[1]);
             spec.tmpfs_size = fields[2].rfind("size=", 0) == 0
                                   ? fields[2].substr(5)
                                   : fields[2];

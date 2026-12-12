@@ -18,9 +18,10 @@
 namespace nsmount {
 
 constexpr uint32_t kIpcMagic = 0x4e534d31u;  // "NSM1"
-constexpr uint32_t kIpcVersion = 1;
+constexpr uint32_t kIpcVersion = 2;
 constexpr uint32_t kMaxPackageBytes = 255;
 constexpr uint32_t kMaxSpaceIdBytes = 64;
+constexpr uint32_t kMaxAppDataDirBytes = 4096;
 
 enum class RequestType : uint32_t {
     kGetNamespace = 1,
@@ -39,7 +40,12 @@ struct Request {
     RequestType type = RequestType::kPing;
     int32_t uid = -1;
     int32_t pid = -1;
+    int32_t gid = -1;
     std::string package_name;
+    // Exact data directory reported by Zygisk in preAppSpecialize. The daemon
+    // uses it only as a hint to resolve access=app ownership and SELinux
+    // context; package authorization still comes from apps.conf.
+    std::string app_data_dir;
 };
 
 std::string EncodeRequest(const Request& request);

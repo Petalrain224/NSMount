@@ -262,6 +262,7 @@ void NamespaceManager::RetireHolder(const std::string& space_id) {
 
 bool NamespaceManager::StartHolder(const std::string& space_id,
                                    const ConfigSignature& signature,
+                                   const AppAccessHint& access_hint,
                                    std::string& error) {
     const std::string config_path =
         config_.data_root + "/spaces/" + space_id + "/mounts.conf";
@@ -324,7 +325,9 @@ bool NamespaceManager::StartHolder(const std::string& space_id,
 
         std::string holder_error;
         bool ok = InitializePrivateNamespace(holder_error);
-        if (ok) ok = ApplyMounts(config_.data_root, space_id, specs, holder_error);
+        if (ok) {
+            ok = ApplyMounts(config_.data_root, space_id, specs, access_hint, holder_error);
+        }
         WriteHolderStatus(status_fd, ok, holder_error);
         close(status_fd);
         if (!ok) {
@@ -369,7 +372,9 @@ bool NamespaceManager::StartHolder(const std::string& space_id,
     return true;
 }
 
-bool NamespaceManager::EnsureHolder(const std::string& space_id, std::string& error) {
+bool NamespaceManager::EnsureHolder(const std::string& space_id,
+                                    const AppAccessHint& access_hint,
+                                    std::string& error) {
     ConfigSignature signature;
     if (!StatMountsConfig(space_id, signature, error)) return false;
     auto it = holders_.find(space_id);
@@ -377,17 +382,18 @@ bool NamespaceManager::EnsureHolder(const std::string& space_id, std::string& er
         if (it->second.signature == signature && HolderAlive(it->second)) return true;
         RetireHolder(space_id);
     }
-    return StartHolder(space_id, signature, error);
+    return StartHolder(space_id, signature, access_hint, error);
 }
 
-bool NamespaceManager::GetNamespace(const std::string& space_id, int& out_fd,
-                                    std::string& error) {
+bool NamespaceManager::GetNamespace(const std::string& space_id,
+                                    const AppAccessHint& access_hint,
+                                    int& out_fd, std::string& error) {
     out_fd = -1;
     if (!IsValidSpaceId(space_id)) {
         error = "invalid space id";
         return false;
     }
-    if (!EnsureHolder(space_id, error)) return false;
+    if (!EnsureHolder(space_id, access_hint, error)) return false;
     auto it = holders_.find(space_id);
     if (it == holders_.end()) {
         error = "namespace holder disappeared";

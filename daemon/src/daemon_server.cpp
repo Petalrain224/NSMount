@@ -198,6 +198,11 @@ bool DaemonServer::HandleClient(int client_fd) {
         return false;
     }
 
+    std::fprintf(stderr,
+                 "nsmount-daemon: namespace request uid=%d pid=%d package=%s\n",
+                 static_cast<int>(request.uid), static_cast<int>(request.pid),
+                 request.package_name.c_str());
+
     std::string space_id;
     bool found = false;
     if (!manager_.ResolvePackage(request.package_name, space_id, found, error)) {
@@ -207,6 +212,8 @@ bool DaemonServer::HandleClient(int client_fd) {
         return false;
     }
     if (!found) {
+        std::fprintf(stderr, "nsmount-daemon: package is not mapped: %s\n",
+                     request.package_name.c_str());
         if (!SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kNotFound, ""), -1,
                                 error)) {
             std::fprintf(stderr, "nsmount-daemon: not-found reply failed: %s\n", error.c_str());
@@ -228,8 +235,10 @@ bool DaemonServer::HandleClient(int client_fd) {
         std::fprintf(stderr, "nsmount-daemon: namespace reply failed: %s\n", error.c_str());
         return false;
     }
-    std::fprintf(stderr, "nsmount-daemon: granted space %s to package %s\n",
-                 space_id.c_str(), request.package_name.c_str());
+    std::fprintf(stderr,
+                 "nsmount-daemon: granted space %s to package %s (uid=%d pid=%d)\n",
+                 space_id.c_str(), request.package_name.c_str(),
+                 static_cast<int>(request.uid), static_cast<int>(request.pid));
     return true;
 }
 

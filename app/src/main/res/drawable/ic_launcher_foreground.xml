@@ -4,13 +4,43 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Three offset mount layers: each rounded panel is an isolated space. -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,24L30,34.5V51.5C30,66.8 40.2,80.9 54,84.5C67.8,80.9 78,66.8 78,51.5V34.5L54,24Z" />
+        android:fillColor="#103D48"
+        android:strokeColor="#3FC7A4"
+        android:strokeWidth="2"
+        android:pathData="M43,22H74Q82,22 82,30V51Q82,59 74,59H43Q35,59 35,51V30Q35,22 43,22Z" />
     <path
-        android:fillColor="#146C4E"
-        android:pathData="M41,44H49.5L52,46.8H66.5C67.9,46.8 69,47.9 69,49.3V62.5C69,63.9 67.9,65 66.5,65H41.5C40.1,65 39,63.9 39,62.5V46.5C39,45.1 40.1,44 41,44Z" />
+        android:fillColor="#0E4D4B"
+        android:strokeColor="#64E5C3"
+        android:strokeWidth="2.4"
+        android:pathData="M35,34H66Q75,34 75,43V62Q75,71 66,71H35Q26,71 26,62V43Q26,34 35,34Z" />
     <path
-        android:fillColor="#A7E8C9"
-        android:pathData="M50.5,58.8L46.7,55L48.3,53.4L50.5,55.6L57.7,48.4L59.3,50Z" />
+        android:fillColor="#0B6758"
+        android:strokeColor="#A7FFE1"
+        android:strokeWidth="2.8"
+        android:pathData="M30,47H59Q68,47 68,56V75Q68,84 59,84H30Q21,84 21,75V56Q21,47 30,47Z" />
+
+    <!-- Bind/path link crossing the independent layers. -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#C7FFF0"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M71,31L65,43L43,68" />
+    <path
+        android:fillColor="#C7FFF0"
+        android:pathData="M71,26A5,5 0,1 1,71,36A5,5 0,1 1,71,26Z" />
+    <path
+        android:fillColor="#071E2A"
+        android:strokeColor="#C7FFF0"
+        android:strokeWidth="2.5"
+        android:pathData="M65,39.5A3.5,3.5 0,1 1,65,46.5A3.5,3.5 0,1 1,65,39.5Z" />
+    <path
+        android:fillColor="#A7FFE1"
+        android:pathData="M43,61A7,7 0,1 1,43,75A7,7 0,1 1,43,61Z" />
+    <path
+        android:fillColor="#0B6758"
+        android:pathData="M43,65.5A2.5,2.5 0,1 1,43,70.5A2.5,2.5 0,1 1,43,65.5Z" />
 </vector>

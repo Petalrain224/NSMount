@@ -2,8 +2,10 @@
 
 NSMount is a root/Zygisk mount-namespace manager. Each **space** is a
 persistent, private mount namespace owned by a holder process. Apps listed in
-`apps.conf` enter their mapped space during Zygisk `preAppSpecialize`; unmapped
-apps perform no namespace request and receive no NSMount mounts.
+`apps.conf` enter their mapped space during Zygisk `preAppSpecialize`. The app
+process never reads the root-only configuration itself: the root companion and
+daemon re-check every request. Unmapped apps receive `kNotFound`, no namespace
+FD, and no NSMount mounts.
 
 ## Design
 
@@ -14,6 +16,9 @@ apps perform no namespace request and receive no NSMount mounts.
 - The daemon passes `/proc/<holder>/ns/mnt` to the Zygisk companion with
   `SCM_RIGHTS`; the companion forwards the same FD to the app process.
 - The app process calls `setns(fd, CLONE_NEWNS)` and closes the FD.
+- NSMount does not install hooks and requests
+  `DLCLOSE_MODULE_LIBRARY`, so Zygisk can unmap the module after
+  specialization instead of leaving its library resident in the target.
 - Stopping the daemon terminates holders. Their private namespaces and mounts
   are released by the kernel; NSMount never performs a global umount.
 
@@ -92,10 +97,35 @@ The workflow also runs host-side parser/IPC tests.
 Configuration changes rebuild the holder lazily on the next request. Already
 running apps stay in their old namespace until force-stopped.
 
+## Device diagnostics
+
+After force-stopping and starting a mapped app:
+
+```bash
+# App-side decisions, companion forwarding, and setns results
+adb logcat -d -s NSMount
+
+# Daemon-side authorization and holder/mount errors
+adb shell su -c 'tail -n 200 /data/adb/nsmount/daemon.log'
+
+# Confirm the target entered a different mount namespace and can see mounts
+adb shell su -c 'cat /proc/<target-pid>/mountinfo'
+adb shell su -c 'readlink /proc/<target-pid>/ns/mnt'
+adb shell su -c 'readlink /proc/1/ns/mnt'
+```
+
+An unmapped app should log `package is not mapped` and its mountinfo must not
+contain the configured NSMount targets.
+
 ## Known device risks
 
 - `setns` from a Zygisk callback depends on capabilities still being available
-  on the target Android/Zygisk implementation.
+  on the target Android/Zygisk implementation. A failure is logged as
+  `setns failed` with the errno text.
 - SELinux policy must permit the companion/daemon/SCM_RIGHTS path on the device.
+- `DLCLOSE_MODULE_LIBRARY` removes this module's library after specialization,
+  but the Zygisk framework's own injection mapping may still be observable on
+  some implementations. Verify `/proc/<pid>/maps` before assuming the module
+  is the source of an anonymous executable mapping.
 - `access=app` recursively changes the mounted source tree; use only when the
   source is dedicated to NSMount and the operation is intentional.

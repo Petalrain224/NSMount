@@ -43,6 +43,7 @@ force-stopped to enter the rebuilt namespace.
 - The daemon accepts only root peers (`SO_PEERCRED`).
 - The protocol has no arbitrary-path or command operation.
 - An app must be mapped in `apps.conf` before any namespace FD is returned.
-- Unmapped apps return from `preAppSpecialize` without connecting to the daemon.
+- The app process does not read `apps.conf`; the root daemon is the only
+  authority. Unmapped apps receive `kNotFound` and no namespace FD.
 - All mounts are performed after `unshare(CLONE_NEWNS)` and
   `mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)` in the holder.

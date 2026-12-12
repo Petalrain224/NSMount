@@ -2,13 +2,14 @@
 //
 // NSMount Zygisk entry point.
 //
-// The app process only performs two cheap checks before any IPC: it must be an
-// application UID and its package must appear in apps.conf. Unmapped apps
-// return immediately. Mapped apps ask the root companion for the held mount
-// namespace FD and enter it during preAppSpecialize.
+// The app process never reads apps.conf: /data/adb/nsmount is root-only, so a
+// sandboxed app cannot be the source of truth for its mapping. Every application
+// process asks the root companion for a namespace; the companion forwards the
+// request to the daemon, which re-reads apps.conf and authorizes every request.
+// Unmapped apps receive kNotFound and are left untouched. Mapped apps receive
+// the held mount namespace FD and enter it during preAppSpecialize.
 #include <android/log.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <jni.h>
 #include <sched.h>
 #include <stddef.h>
@@ -17,9 +18,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include <cstdio>
 #include <string>
-#include <vector>
 
 #include "nsmount_config.h"
 #include "nsmount_ipc.h"
@@ -28,7 +27,6 @@
 namespace {
 
 constexpr const char* kLogTag = "NSMount";
-constexpr const char* kDataRoot = "/data/adb/nsmount";
 
 void Log(int priority, const std::string& message) {
     __android_log_write(priority, kLogTag, message.c_str());
@@ -57,16 +55,6 @@ std::string PackageFromNiceName(std::string name) {
     const size_t colon = name.find(':');
     if (colon != std::string::npos) name.resize(colon);
     return name;
-}
-
-bool ReadMappedSpace(const std::string& package, std::string& space, std::string& error) {
-    std::string text;
-    if (!nsmount::ReadConfigFile(std::string(kDataRoot) + "/apps.conf", text, error, true)) {
-        return false;
-    }
-    std::vector<nsmount::AppMapping> mappings;
-    if (!nsmount::ParseAppsConf(text, mappings, error)) return false;
-    return nsmount::LookupAppSpace(mappings, package, space);
 }
 
 int ConnectAbstractSocket(const std::string& name) {
@@ -105,6 +93,11 @@ public:
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
         if (api_ == nullptr || args == nullptr) return;
 
+        // NSMount does not install hooks. Let Zygisk unmap this library after
+        // specialization so the module leaves no persistent executable mapping
+        // behind in the target process.
+        api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+
         const int32_t uid = static_cast<int32_t>(args->uid);
         if (uid <= 0) return;
         const int32_t app_id = uid % 100000;
@@ -118,21 +111,23 @@ public:
             const std::string candidate = PackageFromNiceName(nice_name);
             if (nsmount::IsValidPackageName(candidate)) package = candidate;
         }
-        if (package.empty()) return;
-
-        // This lookup is deliberately the last step before IPC. Any read or
-        // parse failure means the package is treated as unmapped; there is no
-        // fallback that could create a mount or namespace for an unknown app.
-        std::string mapped_space;
-        std::string error;
-        if (!ReadMappedSpace(package, mapped_space, error)) return;
-
-        const int companion = api_->connectCompanion();
-        if (companion < 0) {
-            Log(ANDROID_LOG_WARN, "cannot connect companion for " + package);
+        if (package.empty()) {
+            Log(ANDROID_LOG_WARN, "cannot determine package name for uid " +
+                                      std::to_string(uid));
             return;
         }
 
+        Log(ANDROID_LOG_INFO, "preAppSpecialize uid=" + std::to_string(uid) +
+                                  " pid=" + std::to_string(getpid()) +
+                                  " package=" + package);
+        const int companion = api_->connectCompanion();
+        if (companion < 0) {
+            Log(ANDROID_LOG_WARN, "cannot connect companion for " + package +
+                                      ": " + strerror(errno));
+            return;
+        }
+
+        std::string error;
         nsmount::Request request;
         request.type = nsmount::RequestType::kGetNamespace;
         request.uid = uid;
@@ -155,10 +150,16 @@ public:
         }
         close(companion);
 
-        if (status != nsmount::IpcStatus::kOk || namespace_fd < 0 ||
-            returned_space != mapped_space) {
+        if (status == nsmount::IpcStatus::kNotFound) {
             if (namespace_fd >= 0) close(namespace_fd);
-            Log(ANDROID_LOG_WARN, "namespace request rejected for " + package);
+            Log(ANDROID_LOG_INFO, "package is not mapped: " + package);
+            return;
+        }
+        if (status != nsmount::IpcStatus::kOk || namespace_fd < 0 ||
+            returned_space.empty()) {
+            if (namespace_fd >= 0) close(namespace_fd);
+            Log(ANDROID_LOG_WARN, "namespace request rejected for " + package +
+                                      " status=" + std::to_string(static_cast<int>(status)));
             return;
         }
         if (setns(namespace_fd, CLONE_NEWNS) != 0) {
@@ -168,7 +169,7 @@ public:
             return;
         }
         close(namespace_fd);
-        Log(ANDROID_LOG_INFO, "entered space " + mapped_space + " for " + package);
+        Log(ANDROID_LOG_INFO, "entered space " + returned_space + " for " + package);
     }
 
 private:
@@ -190,6 +191,7 @@ bool PeerLooksLikeZyoteOrApp(int socket_fd) {
 
 void CompanionHandler(int client) {
     if (!PeerLooksLikeZyoteOrApp(client)) {
+        Log(ANDROID_LOG_WARN, "companion rejected unauthorized peer");
         SendErrorResponse(client, nsmount::IpcStatus::kUnauthorized);
         close(client);
         return;
@@ -204,18 +206,25 @@ void CompanionHandler(int client) {
     }
     if (request.type != nsmount::RequestType::kGetNamespace ||
         !nsmount::IsValidPackageName(request.package_name)) {
+        Log(ANDROID_LOG_WARN, "companion received bad namespace request");
         SendErrorResponse(client, nsmount::IpcStatus::kBadRequest);
         close(client);
         return;
     }
 
+    Log(ANDROID_LOG_INFO, "companion forwarding request uid=" +
+                              std::to_string(request.uid) + " pid=" +
+                              std::to_string(request.pid) + " package=" +
+                              request.package_name);
     const int daemon = ConnectAbstractSocket(nsmount::kDefaultSocketName);
     if (daemon < 0) {
+        Log(ANDROID_LOG_ERROR, "companion cannot connect daemon: " + std::string(strerror(errno)));
         SendErrorResponse(client, nsmount::IpcStatus::kError);
         close(client);
         return;
     }
     if (!nsmount::SendRequest(daemon, request, error)) {
+        Log(ANDROID_LOG_ERROR, "companion cannot send daemon request: " + error);
         SendErrorResponse(client, nsmount::IpcStatus::kError);
         close(daemon);
         close(client);
@@ -226,6 +235,7 @@ void CompanionHandler(int client) {
     std::string space;
     int namespace_fd = -1;
     if (!nsmount::ReceiveResponseWithFd(daemon, status, space, namespace_fd, error)) {
+        Log(ANDROID_LOG_ERROR, "companion daemon response failed: " + error);
         SendErrorResponse(client, nsmount::IpcStatus::kError);
         close(daemon);
         close(client);
@@ -233,9 +243,18 @@ void CompanionHandler(int client) {
     }
     close(daemon);
 
+    if (status != nsmount::IpcStatus::kOk) {
+        Log(ANDROID_LOG_WARN, "daemon rejected package " + request.package_name +
+                                  " status=" + std::to_string(static_cast<int>(status)));
+    } else {
+        Log(ANDROID_LOG_INFO, "daemon granted space " + space + " for " +
+                                  request.package_name);
+    }
     std::string send_error;
-    nsmount::SendResponseWithFd(client, nsmount::EncodeResponse(status, space), namespace_fd,
-                               send_error);
+    if (!nsmount::SendResponseWithFd(client, nsmount::EncodeResponse(status, space),
+                                     namespace_fd, send_error)) {
+        Log(ANDROID_LOG_WARN, "companion cannot return response: " + send_error);
+    }
     if (namespace_fd >= 0) close(namespace_fd);
     close(client);
 }

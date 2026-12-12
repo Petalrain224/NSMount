@@ -80,6 +80,13 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
+      - name: Verify signed APK
+        run: |
+          set -euo pipefail
+          APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -print -quit)"
+          test -n "$APK" || { echo "No release APK was produced" >&2; find app/build/outputs -maxdepth 4 -type f -print >&2 || true; exit 1; }
+          ls -l "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$APK"
       - name: Build native binaries
         run: ./scripts/build-native.sh
       - name: Package module
@@ -88,7 +95,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nsmount-manager-apk
-          path: app/build/outputs/apk/release/app-release.apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
       - name: Upload module
         uses: actions/upload-artifact@v4
         with:

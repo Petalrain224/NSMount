@@ -209,7 +209,9 @@ bool DaemonServer::HandleClient(int client_fd) {
         }
         return true;
     }
-    if (request.type != RequestType::kGetNamespace) {
+    if (request.type != RequestType::kResolveMapping &&
+        request.type != RequestType::kApplyNamespace &&
+        request.type != RequestType::kGetNamespace) {
         SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kBadRequest, ""), -1, error);
         return false;
     }
@@ -219,10 +221,11 @@ bool DaemonServer::HandleClient(int client_fd) {
     }
 
     std::fprintf(stderr,
-                 "nsmount-daemon: namespace request uid=%d pid=%d package=%s data_dir=%s "
-                 "app_mount_ns=%s\n",
-                 static_cast<int>(request.uid), static_cast<int>(request.pid),
-                 request.package_name.c_str(), request.app_data_dir.c_str(),
+                 "nsmount-daemon: request type=%d uid=%d pid=%d package=%s data_dir=%s "
+                 "ns_fd=%s\n",
+                 static_cast<int>(request.type), static_cast<int>(request.uid),
+                 static_cast<int>(request.pid), request.package_name.c_str(),
+                 request.app_data_dir.c_str(),
                  app_mount_ns.get() >= 0 ? "yes" : "no");
 
     std::string space_id;
@@ -248,6 +251,47 @@ bool DaemonServer::HandleClient(int client_fd) {
     access_hint.gid = request.gid;
     access_hint.package_name = request.package_name;
     access_hint.app_data_dir = request.app_data_dir;
+
+    if (request.type == RequestType::kResolveMapping) {
+        if (!SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kOk, space_id), -1,
+                                error)) {
+            std::fprintf(stderr, "nsmount-daemon: resolve reply failed: %s\n", error.c_str());
+            return false;
+        }
+        std::fprintf(stderr, "nsmount-daemon: resolved package %s to space %s\n",
+                     request.package_name.c_str(), space_id.c_str());
+        return true;
+    }
+
+    if (request.type == RequestType::kApplyNamespace) {
+        if (app_mount_ns.get() < 0) {
+            SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kBadRequest, ""), -1,
+                               error);
+            std::fprintf(stderr,
+                         "nsmount-daemon: apply request for %s is missing namespace FD\n",
+                         request.package_name.c_str());
+            return false;
+        }
+        if (!manager_.ApplyToNamespace(space_id, access_hint, app_mount_ns.get(), error)) {
+            SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kError, ""), -1, error);
+            std::fprintf(stderr, "nsmount-daemon: cannot apply space %s to %s: %s\n",
+                         space_id.c_str(), request.package_name.c_str(), error.c_str());
+            return false;
+        }
+        if (!SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kOk, space_id), -1,
+                                error)) {
+            std::fprintf(stderr, "nsmount-daemon: apply reply failed: %s\n", error.c_str());
+            return false;
+        }
+        std::fprintf(stderr,
+                     "nsmount-daemon: applied space %s to final namespace of %s "
+                     "(uid=%d pid=%d)\n",
+                     space_id.c_str(), request.package_name.c_str(),
+                     static_cast<int>(request.uid), static_cast<int>(request.pid));
+        return true;
+    }
+
+    // Legacy kGetNamespace path. It is no longer used by the Zygisk module.
     int namespace_fd = -1;
     if (!manager_.GetNamespace(space_id, access_hint, app_mount_ns.get(), namespace_fd,
                                error)) {
@@ -264,7 +308,8 @@ bool DaemonServer::HandleClient(int client_fd) {
         return false;
     }
     std::fprintf(stderr,
-                 "nsmount-daemon: granted space %s to package %s (uid=%d pid=%d)\n",
+                 "nsmount-daemon: granted legacy holder space %s to package %s "
+                 "(uid=%d pid=%d)\n",
                  space_id.c_str(), request.package_name.c_str(),
                  static_cast<int>(request.uid), static_cast<int>(request.pid));
     return true;

@@ -2,18 +2,30 @@
 //
 // NSMount Zygisk entry point.
 //
-// The app process never reads apps.conf: /data/adb/nsmount is root-only, so a
-// sandboxed app cannot be the source of truth for its mapping. Every application
-// process asks the root companion for a namespace; the companion forwards the
-// request to the daemon, which re-reads apps.conf and authorizes every request.
-// Unmapped apps receive kNotFound and are left untouched. Mapped apps receive
-// the held mount namespace FD and enter it during preAppSpecialize.
+// Package authorization is checked before app specialization, but the actual
+// mount application is deliberately delayed until postAppSpecialize. Android
+// creates the final app-specific mount namespace (including the /data/user
+// tmpfs and per-app data bind mounts) after preAppSpecialize, so mounts created
+// earlier are hidden by that later Android mount work.
+//
+// The pre phase:
+//   1. checks a readable mapped-package snapshot before touching the companion;
+//   2. asks the root companion to re-check apps.conf authoritatively; and
+//   3. passes the companion one end of a private control socket.
+//
+// The post phase writes a single "ready" byte on that socket. The root
+// companion then opens /proc/<pid>/ns/mnt for the same process and asks the
+// daemon to apply the space's mounts.conf inside that exact final namespace.
+// The app blocks until the apply has completed, so no app code can run before
+// its mounts are visible.
 #include <android/log.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
-#include <sched.h>
+#include <poll.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -28,6 +40,11 @@
 namespace {
 
 constexpr const char* kLogTag = "NSMount";
+constexpr const char* kMappedPackagesFile = "mapped_packages.conf";
+constexpr size_t kMaxSnapshotBytes = 1024 * 1024;
+constexpr int kPostSignalTimeoutMs = 60000;
+constexpr int kApplyReplyTimeoutMs = 30000;
+constexpr uint32_t kMaxApplyDetailBytes = 65536;
 
 void Log(int priority, const std::string& message) {
     __android_log_write(priority, kLogTag, message.c_str());
@@ -84,6 +101,117 @@ bool SendErrorResponse(int socket_fd, nsmount::IpcStatus status) {
         socket_fd, nsmount::EncodeResponse(status, ""), -1, error);
 }
 
+// The module directory is readable by zygote during preAppSpecialize (which is
+// why Api::getModuleDir is used instead of reading root-only config directly).
+// This snapshot is a fast negative filter only; the daemon still re-reads
+// apps.conf before authorizing any mount work.
+bool PackageInMappedSnapshot(zygisk::Api* api, const std::string& package) {
+    if (api == nullptr) return false;
+    const int dir_fd = api->getModuleDir();
+    if (dir_fd < 0) {
+        Log(ANDROID_LOG_WARN, "cannot open module directory for mapped-package snapshot");
+        return false;
+    }
+    const int fd = openat(dir_fd, kMappedPackagesFile,
+                          O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    close(dir_fd);
+    if (fd < 0) {
+        Log(ANDROID_LOG_WARN, std::string("cannot read mapped-package snapshot: ") +
+                                  strerror(errno));
+        return false;
+    }
+
+    std::string text;
+    char buffer[4096];
+    bool too_large = false;
+    while (true) {
+        const ssize_t count = read(fd, buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) {
+            Log(ANDROID_LOG_WARN, std::string("read mapped-package snapshot failed: ") +
+                                      strerror(errno));
+            close(fd);
+            return false;
+        }
+        if (count == 0) break;
+        if (text.size() + static_cast<size_t>(count) > kMaxSnapshotBytes) {
+            too_large = true;
+            break;
+        }
+        text.append(buffer, static_cast<size_t>(count));
+    }
+    close(fd);
+    if (too_large) {
+        Log(ANDROID_LOG_WARN, "mapped-package snapshot is too large");
+        return false;
+    }
+
+    size_t offset = 0;
+    while (offset <= text.size()) {
+        const size_t newline = text.find('\n', offset);
+        const size_t end = newline == std::string::npos ? text.size() : newline;
+        size_t begin = offset;
+        size_t line_end = end;
+        while (begin < line_end &&
+               isspace(static_cast<unsigned char>(text[begin]))) {
+            ++begin;
+        }
+        while (line_end > begin &&
+               isspace(static_cast<unsigned char>(text[line_end - 1]))) {
+            --line_end;
+        }
+        if (begin < line_end && text[begin] != '#') {
+            size_t token_end = begin;
+            while (token_end < line_end &&
+                   !isspace(static_cast<unsigned char>(text[token_end]))) {
+                ++token_end;
+            }
+            if (text.compare(begin, token_end - begin, package) == 0 &&
+                token_end - begin == package.size()) {
+                return true;
+            }
+        }
+        if (newline == std::string::npos) break;
+        offset = newline + 1;
+    }
+    return false;
+}
+
+bool WriteControlReply(int fd, bool ok, const std::string& detail) {
+    std::string message;
+    std::string trimmed = detail;
+    if (trimmed.size() > kMaxApplyDetailBytes) trimmed.resize(kMaxApplyDetailBytes);
+    const uint32_t status = ok ? 0u : 1u;
+    const uint32_t length = static_cast<uint32_t>(trimmed.size());
+    message.append(reinterpret_cast<const char*>(&status), sizeof(status));
+    message.append(reinterpret_cast<const char*>(&length), sizeof(length));
+    message.append(trimmed);
+    std::string error;
+    return nsmount::WriteExact(fd, message.data(), message.size(), error);
+}
+
+bool ReadControlReply(int fd, bool& ok, std::string& detail) {
+    uint32_t status = 1;
+    uint32_t length = 0;
+    std::string error;
+    if (!nsmount::ReadExact(fd, &status, sizeof(status), error) ||
+        !nsmount::ReadExact(fd, &length, sizeof(length), error)) {
+        Log(ANDROID_LOG_WARN, "cannot read mount-apply result: " + error);
+        return false;
+    }
+    if (length > kMaxApplyDetailBytes) {
+        Log(ANDROID_LOG_WARN, "mount-apply result is oversized");
+        return false;
+    }
+    detail.assign(length, '\0');
+    if (length > 0 && !nsmount::ReadExact(fd, detail.data(), detail.size(), error)) {
+        Log(ANDROID_LOG_WARN, "cannot read mount-apply detail: " + error);
+        return false;
+    }
+    ok = status == 0;
+    return true;
+}
+
 class NSMountModule final : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api* api, JNIEnv* env) override {
@@ -94,9 +222,8 @@ public:
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
         if (api_ == nullptr || args == nullptr) return;
 
-        // NSMount does not install hooks. Let Zygisk unmap this library after
-        // specialization so the module leaves no persistent executable mapping
-        // behind in the target process.
+        // NSMount installs no hooks. Ask Zygisk to unmap this library after
+        // specialization so it does not remain resident in the target process.
         api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
 
         const int32_t uid = static_cast<int32_t>(args->uid);
@@ -118,6 +245,26 @@ public:
             return;
         }
 
+        // Do not even connect the root companion for packages that are not in
+        // the mapping snapshot. This keeps unmapped processes free of NSMount
+        // IPC, namespace, and mount activity.
+        if (!PackageInMappedSnapshot(api_, package)) {
+            return;
+        }
+
+        int control[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, control) != 0) {
+            Log(ANDROID_LOG_WARN, std::string("cannot create post-specialize control socket: ") +
+                                      strerror(errno));
+            return;
+        }
+        if (!api_->exemptFd(control[0])) {
+            Log(ANDROID_LOG_WARN, "cannot exempt post-specialize control FD");
+            close(control[0]);
+            close(control[1]);
+            return;
+        }
+
         Log(ANDROID_LOG_INFO, "preAppSpecialize uid=" + std::to_string(uid) +
                                   " pid=" + std::to_string(getpid()) +
                                   " package=" + package +
@@ -126,76 +273,121 @@ public:
         if (companion < 0) {
             Log(ANDROID_LOG_WARN, "cannot connect companion for " + package +
                                       ": " + strerror(errno));
+            close(control[0]);
+            close(control[1]);
             return;
         }
 
         std::string error;
         nsmount::Request request;
-        request.type = nsmount::RequestType::kGetNamespace;
+        request.type = nsmount::RequestType::kResolveMapping;
         request.uid = uid;
         request.pid = static_cast<int32_t>(getpid());
         request.gid = static_cast<int32_t>(args->gid);
         request.package_name = package;
         request.app_data_dir = data_dir;
 
-        // Clone the namespace topology that this process currently sees. A
-        // daemon-side holder created from the daemon's own namespace can see a
-        // different /data/user/0 layout than the app (Android gives each app a
-        // private app-data mount tree). Passing this FD lets the holder build
-        // the space from the requester's actual view, so configured sources and
-        // targets resolve to the same dentries the app will use after setns.
-        const int app_mount_ns = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
-        if (app_mount_ns < 0) {
-            Log(ANDROID_LOG_WARN, "cannot open current mount namespace for " + package +
-                                      ": " + strerror(errno));
-        }
-        if (!nsmount::SendRequestWithFd(companion, request, app_mount_ns, error)) {
-            if (app_mount_ns >= 0) close(app_mount_ns);
-            Log(ANDROID_LOG_WARN, "cannot request namespace for " + package + ": " + error);
+        // Give the companion the process-side end of the control socket. The
+        // companion holds it across specialization and later uses it to tell
+        // this exact process when the final-namespace apply has finished.
+        const bool sent = nsmount::SendRequestWithFd(companion, request, control[1], error);
+        close(control[1]);
+        if (!sent) {
+            Log(ANDROID_LOG_WARN, "cannot request mapping for " + package + ": " + error);
+            close(control[0]);
             close(companion);
             return;
         }
-        if (app_mount_ns >= 0) close(app_mount_ns);
 
         nsmount::IpcStatus status = nsmount::IpcStatus::kError;
         std::string returned_space;
-        int namespace_fd = -1;
-        if (!nsmount::ReceiveResponseWithFd(companion, status, returned_space, namespace_fd,
+        int unexpected_fd = -1;
+        if (!nsmount::ReceiveResponseWithFd(companion, status, returned_space, unexpected_fd,
                                             error)) {
-            Log(ANDROID_LOG_WARN, "namespace response failed for " + package + ": " + error);
+            Log(ANDROID_LOG_WARN, "mapping response failed for " + package + ": " + error);
+            if (unexpected_fd >= 0) close(unexpected_fd);
+            close(control[0]);
             close(companion);
             return;
         }
         close(companion);
+        if (unexpected_fd >= 0) close(unexpected_fd);
 
         if (status == nsmount::IpcStatus::kNotFound) {
-            if (namespace_fd >= 0) close(namespace_fd);
             Log(ANDROID_LOG_INFO, "package is not mapped: " + package);
+            close(control[0]);
             return;
         }
-        if (status != nsmount::IpcStatus::kOk || namespace_fd < 0 ||
-            returned_space.empty()) {
-            if (namespace_fd >= 0) close(namespace_fd);
-            Log(ANDROID_LOG_WARN, "namespace request rejected for " + package +
+        if (status != nsmount::IpcStatus::kOk || returned_space.empty()) {
+            Log(ANDROID_LOG_WARN, "mapping request rejected for " + package +
                                       " status=" + std::to_string(static_cast<int>(status)));
+            close(control[0]);
             return;
         }
-        if (setns(namespace_fd, CLONE_NEWNS) != 0) {
-            Log(ANDROID_LOG_ERROR,
-                "setns failed for " + package + ": " + strerror(errno));
-            close(namespace_fd);
+
+        control_fd_ = control[0];
+        active_package_ = package;
+        active_space_ = returned_space;
+        Log(ANDROID_LOG_INFO, "prepared space " + active_space_ + " for " + package);
+    }
+
+    void postAppSpecialize([[maybe_unused]] const zygisk::AppSpecializeArgs* args) override {
+        if (control_fd_ < 0) return;
+
+        const int control_fd = control_fd_;
+        control_fd_ = -1;
+        const std::string package = active_package_;
+        const std::string space = active_space_;
+        active_package_.clear();
+        active_space_.clear();
+
+        const char ready = 1;
+        std::string error;
+        if (!nsmount::WriteExact(control_fd, &ready, sizeof(ready), error)) {
+            Log(ANDROID_LOG_WARN, "cannot signal post-specialize readiness for " + package +
+                                      ": " + error);
+            close(control_fd);
             return;
         }
-        close(namespace_fd);
-        Log(ANDROID_LOG_INFO, "entered space " + returned_space + " for " + package);
+
+        struct pollfd pfd {};
+        pfd.fd = control_fd;
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        int ready_count = 0;
+        do {
+            ready_count = poll(&pfd, 1, kApplyReplyTimeoutMs);
+        } while (ready_count < 0 && errno == EINTR);
+        if (ready_count <= 0) {
+            Log(ANDROID_LOG_WARN, "timed out waiting for mount application for " + package);
+            close(control_fd);
+            return;
+        }
+
+        bool ok = false;
+        std::string detail;
+        if (!ReadControlReply(control_fd, ok, detail)) {
+            close(control_fd);
+            return;
+        }
+        close(control_fd);
+        if (ok) {
+            Log(ANDROID_LOG_INFO, "applied space " + space + " to final namespace for " +
+                                      package);
+        } else {
+            Log(ANDROID_LOG_ERROR, "mount application failed for " + package + ": " +
+                                       (detail.empty() ? "unknown error" : detail));
+        }
     }
 
 private:
     zygisk::Api* api_ = nullptr;
     JNIEnv* env_ = nullptr;
+    int control_fd_ = -1;
+    std::string active_package_;
+    std::string active_space_;
 };
 
-bool PeerLooksLikeZyoteOrApp(int socket_fd) {
+bool PeerLooksLikeZygoteOrApp(int socket_fd) {
     struct ucred credentials {};
     socklen_t length = sizeof(credentials);
     if (getsockopt(socket_fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) != 0 ||
@@ -207,8 +399,15 @@ bool PeerLooksLikeZyoteOrApp(int socket_fd) {
     return app_id >= 10000u && app_id <= 19999u;
 }
 
+void SendControlResult(int control_fd, bool ok, const std::string& detail) {
+    if (control_fd < 0) return;
+    if (!WriteControlReply(control_fd, ok, detail)) {
+        Log(ANDROID_LOG_WARN, "cannot send mount-apply result to app");
+    }
+}
+
 void CompanionHandler(int client) {
-    if (!PeerLooksLikeZyoteOrApp(client)) {
+    if (!PeerLooksLikeZygoteOrApp(client)) {
         Log(ANDROID_LOG_WARN, "companion rejected unauthorized peer");
         SendErrorResponse(client, nsmount::IpcStatus::kUnauthorized);
         close(client);
@@ -217,69 +416,166 @@ void CompanionHandler(int client) {
 
     nsmount::Request request;
     std::string error;
-    int app_mount_ns = -1;
-    if (!nsmount::ReceiveRequestWithFd(client, request, app_mount_ns, error)) {
+    int control_fd = -1;
+    if (!nsmount::ReceiveRequestWithFd(client, request, control_fd, error)) {
         SendErrorResponse(client, nsmount::IpcStatus::kBadRequest);
+        if (control_fd >= 0) close(control_fd);
         close(client);
         return;
     }
-    if (request.type != nsmount::RequestType::kGetNamespace ||
-        !nsmount::IsValidPackageName(request.package_name)) {
-        Log(ANDROID_LOG_WARN, "companion received bad namespace request");
+    if (request.type != nsmount::RequestType::kResolveMapping ||
+        !nsmount::IsValidPackageName(request.package_name) || control_fd < 0) {
+        Log(ANDROID_LOG_WARN, "companion received bad mapping request");
         SendErrorResponse(client, nsmount::IpcStatus::kBadRequest);
-        if (app_mount_ns >= 0) close(app_mount_ns);
+        if (control_fd >= 0) close(control_fd);
         close(client);
         return;
     }
 
-    Log(ANDROID_LOG_INFO, "companion forwarding request uid=" +
+    Log(ANDROID_LOG_INFO, "companion resolving uid=" +
                               std::to_string(request.uid) + " pid=" +
                               std::to_string(request.pid) + " package=" +
                               request.package_name);
     const int daemon = ConnectAbstractSocket(nsmount::kDefaultSocketName);
     if (daemon < 0) {
-        Log(ANDROID_LOG_ERROR, "companion cannot connect daemon: " + std::string(strerror(errno)));
+        Log(ANDROID_LOG_ERROR, "companion cannot connect daemon: " +
+                                   std::string(strerror(errno)));
         SendErrorResponse(client, nsmount::IpcStatus::kError);
-        if (app_mount_ns >= 0) close(app_mount_ns);
+        close(control_fd);
         close(client);
         return;
     }
-    if (!nsmount::SendRequestWithFd(daemon, request, app_mount_ns, error)) {
-        Log(ANDROID_LOG_ERROR, "companion cannot send daemon request: " + error);
+    if (!nsmount::SendRequest(daemon, request, error)) {
+        Log(ANDROID_LOG_ERROR, "companion cannot send resolve request: " + error);
         SendErrorResponse(client, nsmount::IpcStatus::kError);
-        if (app_mount_ns >= 0) close(app_mount_ns);
+        close(control_fd);
         close(daemon);
         close(client);
         return;
     }
-    if (app_mount_ns >= 0) close(app_mount_ns);
 
     nsmount::IpcStatus status = nsmount::IpcStatus::kError;
     std::string space;
-    int namespace_fd = -1;
-    if (!nsmount::ReceiveResponseWithFd(daemon, status, space, namespace_fd, error)) {
-        Log(ANDROID_LOG_ERROR, "companion daemon response failed: " + error);
+    int unexpected_fd = -1;
+    if (!nsmount::ReceiveResponseWithFd(daemon, status, space, unexpected_fd, error)) {
+        Log(ANDROID_LOG_ERROR, "companion resolve response failed: " + error);
         SendErrorResponse(client, nsmount::IpcStatus::kError);
+        if (unexpected_fd >= 0) close(unexpected_fd);
+        close(control_fd);
         close(daemon);
         close(client);
         return;
     }
     close(daemon);
+    if (unexpected_fd >= 0) close(unexpected_fd);
 
     if (status != nsmount::IpcStatus::kOk) {
         Log(ANDROID_LOG_WARN, "daemon rejected package " + request.package_name +
                                   " status=" + std::to_string(static_cast<int>(status)));
     } else {
-        Log(ANDROID_LOG_INFO, "daemon granted space " + space + " for " +
+        Log(ANDROID_LOG_INFO, "daemon resolved space " + space + " for " +
                                   request.package_name);
     }
     std::string send_error;
-    if (!nsmount::SendResponseWithFd(client, nsmount::EncodeResponse(status, space),
-                                     namespace_fd, send_error)) {
-        Log(ANDROID_LOG_WARN, "companion cannot return response: " + send_error);
+    if (!nsmount::SendResponseWithFd(client, nsmount::EncodeResponse(status, space), -1,
+                                     send_error)) {
+        Log(ANDROID_LOG_WARN, "companion cannot return resolve response: " + send_error);
+        close(control_fd);
+        close(client);
+        return;
     }
-    if (namespace_fd >= 0) close(namespace_fd);
     close(client);
+    if (status != nsmount::IpcStatus::kOk) {
+        close(control_fd);
+        return;
+    }
+
+    // The pre-specialization response has been delivered. Wait until the same
+    // process reaches postAppSpecialize, at which point /proc/<pid>/ns/mnt is
+    // the final Android app mount namespace rather than the pre-app view.
+    struct pollfd pfd {};
+    pfd.fd = control_fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    int ready_count = 0;
+    do {
+        ready_count = poll(&pfd, 1, kPostSignalTimeoutMs);
+    } while (ready_count < 0 && errno == EINTR);
+    if (ready_count <= 0) {
+        SendControlResult(control_fd, false, "timed out waiting for postAppSpecialize");
+        close(control_fd);
+        return;
+    }
+    char ready = 0;
+    if (!nsmount::ReadExact(control_fd, &ready, sizeof(ready), error) || ready != 1) {
+        SendControlResult(control_fd, false, "invalid post-specialize readiness signal");
+        close(control_fd);
+        return;
+    }
+
+    const std::string namespace_path =
+        "/proc/" + std::to_string(request.pid) + "/ns/mnt";
+    const int final_namespace = open(namespace_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (final_namespace < 0) {
+        const std::string detail = "cannot open final app mount namespace: " +
+                                   std::string(strerror(errno));
+        Log(ANDROID_LOG_ERROR, detail);
+        SendControlResult(control_fd, false, detail);
+        close(control_fd);
+        return;
+    }
+
+    nsmount::Request apply_request = request;
+    apply_request.type = nsmount::RequestType::kApplyNamespace;
+    const int apply_daemon = ConnectAbstractSocket(nsmount::kDefaultSocketName);
+    if (apply_daemon < 0) {
+        const std::string detail = "cannot connect daemon for mount apply: " +
+                                   std::string(strerror(errno));
+        Log(ANDROID_LOG_ERROR, detail);
+        SendControlResult(control_fd, false, detail);
+        close(final_namespace);
+        close(control_fd);
+        return;
+    }
+    if (!nsmount::SendRequestWithFd(apply_daemon, apply_request, final_namespace, error)) {
+        const std::string detail = "cannot send mount-apply request: " + error;
+        Log(ANDROID_LOG_ERROR, detail);
+        SendControlResult(control_fd, false, detail);
+        close(apply_daemon);
+        close(final_namespace);
+        close(control_fd);
+        return;
+    }
+    close(final_namespace);
+
+    nsmount::IpcStatus apply_status = nsmount::IpcStatus::kError;
+    std::string applied_space;
+    int reply_fd = -1;
+    if (!nsmount::ReceiveResponseWithFd(apply_daemon, apply_status, applied_space, reply_fd,
+                                        error)) {
+        const std::string detail = "mount-apply response failed: " + error;
+        Log(ANDROID_LOG_ERROR, detail);
+        SendControlResult(control_fd, false, detail);
+        if (reply_fd >= 0) close(reply_fd);
+        close(apply_daemon);
+        close(control_fd);
+        return;
+    }
+    close(apply_daemon);
+    if (reply_fd >= 0) close(reply_fd);
+
+    const bool ok = apply_status == nsmount::IpcStatus::kOk;
+    if (ok) {
+        Log(ANDROID_LOG_INFO, "daemon applied space " + applied_space + " to " +
+                                  request.package_name + " final namespace");
+        SendControlResult(control_fd, true, "");
+    } else {
+        const std::string detail =
+            "daemon mount apply failed with status " +
+            std::to_string(static_cast<int>(apply_status));
+        Log(ANDROID_LOG_ERROR, detail);
+        SendControlResult(control_fd, false, detail);
+    }
+    close(control_fd);
 }
 
 }  // namespace

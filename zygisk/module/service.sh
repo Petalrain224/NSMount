@@ -13,13 +13,23 @@ MODDIR=${0%/*}
   [ -f /data/adb/nsmount/apps.conf ] || : > /data/adb/nsmount/apps.conf
   chmod 0600 /data/adb/nsmount/apps.conf
 
-  LOG=/data/adb/nsmount/daemon.log
-  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 262144 ]; then
-    tail -c 131072 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+  SNAPSHOT="$MODDIR/mapped_packages.conf"
+  SNAPSHOT_TMP="$MODDIR/.mapped_packages.conf.tmp"
+  if [ -f /data/adb/nsmount/apps.conf ]; then
+    awk 'BEGIN { FS="[ \t]+" } /^[ \t]*#/ { next } NF >= 2 && $1 !~ /^#/ { print $1 }' \
+      /data/adb/nsmount/apps.conf > "$SNAPSHOT_TMP" || : > "$SNAPSHOT_TMP"
+  else
+    : > "$SNAPSHOT_TMP"
   fi
+  chmod 0644 "$SNAPSHOT_TMP"
+  if command -v chcon >/dev/null 2>&1; then
+    chcon u:object_r:system_file:s0 "$SNAPSHOT_TMP" 2>/dev/null || true
+  fi
+  mv -f "$SNAPSHOT_TMP" "$SNAPSHOT"
 
+  LOG=/data/adb/nsmount/daemon.log
   if ! pidof nsmount-daemon >/dev/null 2>&1; then
     "$MODDIR/bin/nsmount-daemon" --data-root /data/adb/nsmount --socket nsmount \
-      </dev/null >>"$LOG" 2>&1 &
+      --log-file "$LOG" </dev/null >>"$LOG" 2>&1 &
   fi
 ) </dev/null >/dev/null 2>&1 &

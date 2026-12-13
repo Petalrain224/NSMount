@@ -25,6 +25,7 @@ class NsMountRepository(private val context: Context) {
     private val appsPath = "$dataRoot/apps.conf"
     private val spacesPath = "$dataRoot/spaces"
     private val moduleDir = "/data/adb/modules/nsmount"
+    private val mappedPackagesPath = "$moduleDir/mapped_packages.conf"
 
     private val spaceIdRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -151,7 +152,11 @@ class NsMountRepository(private val context: Context) {
 
     suspend fun writeApps(mappings: List<AppMapping>) = withContext(Dispatchers.IO) {
         mkdirs(dataRoot)
-        writeFileAtomic(appsPath, encodeApps(mappings))
+        writeFileAtomic(appsPath, encodeApps(mappings), "600")
+        // Zygisk reads this readable snapshot during preAppSpecialize to avoid
+        // doing any companion/namespace work for unmapped packages. The root
+        // daemon still re-reads apps.conf before authorizing every mount.
+        writeMappedPackagesSnapshot(mappings)
     }
 
     suspend fun readDaemonLog(): String = withContext(Dispatchers.IO) {
@@ -178,7 +183,7 @@ class NsMountRepository(private val context: Context) {
             if pidof nsmount-daemon >/dev/null 2>&1; then exit 0; fi
             [ -x ${shellQuote(daemon)} ] || { echo "daemon binary not found" >&2; exit 4; }
             nohup ${shellQuote(daemon)} --data-root ${shellQuote(dataRoot)} --socket nsmount \
-              </dev/null >>${shellQuote(log)} 2>&1 &
+              --log-file ${shellQuote(log)} </dev/null >>${shellQuote(log)} 2>&1 &
             """.trimIndent()
         )
         requireOk(result, "start daemon")
@@ -208,10 +213,36 @@ class NsMountRepository(private val context: Context) {
         requireOk(result, "prepare directory")
     }
 
-    private fun writeFileAtomic(path: String, content: String) {
+    private fun writeMappedPackagesSnapshot(mappings: List<AppMapping>) {
+        val moduleExists = shell.run("test -d ${shellQuote(moduleDir)}")
+        if (!moduleExists.ok) return
+        val content = buildString {
+            mappings.sortedBy { it.packageName }
+                .distinctBy { it.packageName }
+                .forEach { appendLine(it.packageName) }
+        }
+        writeFileAtomic(
+            mappedPackagesPath,
+            content,
+            mode = "644",
+            selinuxContext = "u:object_r:system_file:s0",
+        )
+    }
+
+    private fun writeFileAtomic(
+        path: String,
+        content: String,
+        mode: String = "600",
+        selinuxContext: String? = null,
+    ) {
         val parent = path.substringBeforeLast('/')
         val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         val tempPrefix = shellQuote("$parent/.nsmount.tmp.")
+        val contextCommand = if (selinuxContext == null) "" else """
+            if command -v chcon >/dev/null 2>&1; then
+              chcon ${shellQuote(selinuxContext)} "${'$'}tmp" 2>/dev/null || true
+            fi
+        """.trimIndent()
         val result = shell.run(
             """
             set -e
@@ -221,7 +252,8 @@ class NsMountRepository(private val context: Context) {
             trap 'rm -f "${'$'}tmp"' EXIT
             printf '%s' '$encoded' | base64 -d > "${'$'}tmp"
             chown 0:0 "${'$'}tmp"
-            chmod 600 "${'$'}tmp"
+            chmod $mode "${'$'}tmp"
+            $contextCommand
             mv -f "${'$'}tmp" ${shellQuote(path)}
             trap - EXIT
             """.trimIndent()

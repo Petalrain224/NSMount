@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Minimal, versioned IPC used between:
-//   app process (Zygisk preAppSpecialize)
+//   app process (Zygisk pre/postAppSpecialize)
 //       -> Zygisk root companion
-//       -> nsmount-daemon
-//       -> namespace FD back to the app process.
+//       -> nsmount-daemon.
 //
-// Only root peers may ask the daemon for a namespace. The protocol carries a
-// package name and returns an already-open namespace FD over SCM_RIGHTS; it
-// never accepts shell commands or arbitrary paths from the app process.
+// The pre-specialization phase only resolves whether a package is mapped. The
+// post-specialization phase attaches the process's final mount-namespace FD so
+// the daemon can apply the configured mounts after Android has finished
+// building the app-specific mount view. Only root peers may talk to the daemon;
+// the protocol never accepts shell commands or arbitrary paths.
 #ifndef NSMOUNT_IPC_H
 #define NSMOUNT_IPC_H
 
@@ -18,14 +19,20 @@
 namespace nsmount {
 
 constexpr uint32_t kIpcMagic = 0x4e534d31u;  // "NSM1"
-constexpr uint32_t kIpcVersion = 2;
+constexpr uint32_t kIpcVersion = 3;
 constexpr uint32_t kMaxPackageBytes = 255;
 constexpr uint32_t kMaxSpaceIdBytes = 64;
 constexpr uint32_t kMaxAppDataDirBytes = 4096;
 
 enum class RequestType : uint32_t {
+    // Legacy held-namespace lookup kept for protocol compatibility.
     kGetNamespace = 1,
     kPing = 2,
+    // Authoritative apps.conf lookup. Used before specialization so unmapped
+    // packages never perform any companion or namespace work.
+    kResolveMapping = 3,
+    // Apply mounts to the final namespace FD supplied by the root companion.
+    kApplyNamespace = 4,
 };
 
 enum class IpcStatus : uint32_t {
@@ -61,8 +68,9 @@ bool WriteExact(int fd, const void* data, size_t size, std::string& error);
 
 // Length-prefixed request framing. Requests use a 4-byte little-endian payload
 // length followed by the EncodeRequest() payload. The WithFd variants attach at
-// most one SCM_RIGHTS FD (the requester's mount namespace FD). The plain
-// wrappers are equivalent to passing -1 and are kept for ping/test callers.
+// most one SCM_RIGHTS FD (either a control socket or the final mount-namespace
+// FD). The plain wrappers are equivalent to passing -1 and are kept for
+// ping/test callers.
 bool SendRequest(int socket_fd, const Request& request, std::string& error);
 bool ReceiveRequest(int socket_fd, Request& out, std::string& error);
 bool SendRequestWithFd(int socket_fd, const Request& request, int passing_fd,

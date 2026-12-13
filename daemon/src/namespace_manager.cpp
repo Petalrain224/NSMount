@@ -464,6 +464,108 @@ bool NamespaceManager::EnsureHolder(const std::string& space_id,
                        app_namespace_inode, out_holder_key, error);
 }
 
+bool NamespaceManager::ApplyToNamespace(const std::string& space_id,
+                                        const AppAccessHint& access_hint,
+                                        int app_mount_ns_fd, std::string& error) {
+    if (!IsValidSpaceId(space_id)) {
+        error = "invalid space id";
+        return false;
+    }
+    if (app_mount_ns_fd < 0) {
+        error = "missing final app mount namespace FD";
+        return false;
+    }
+
+    const std::string config_path =
+        config_.data_root + "/spaces/" + space_id + "/mounts.conf";
+    std::string config_text;
+    if (!ReadConfigFile(config_path, config_text, error, true)) return false;
+    std::vector<MountSpec> specs;
+    if (!ParseMountsConf(config_text, specs, error)) {
+        error = space_id + "/mounts.conf: " + error;
+        return false;
+    }
+
+    int status_pipe[2] = {-1, -1};
+    if (pipe2(status_pipe, O_CLOEXEC) != 0) {
+        error = ErrnoMessage("create namespace applier pipe");
+        return false;
+    }
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        error = ErrnoMessage("fork namespace applier");
+        close(status_pipe[0]);
+        close(status_pipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(status_pipe[0]);
+        int status_fd = status_pipe[1];
+        if (status_fd < 3) {
+            const int moved = fcntl(status_fd, F_DUPFD_CLOEXEC, 3);
+            if (moved >= 0) {
+                close(status_fd);
+                status_fd = moved;
+            }
+        }
+        // Only the status pipe and the supplied namespace FD must survive.
+        // Closing the daemon's listener and lock descriptors here also avoids
+        // keeping daemon resources alive while the helper runs.
+        CloseExtraFds(status_fd, app_mount_ns_fd, -1);
+
+        prctl(PR_SET_NAME, "nsmount-applier", 0, 0, 0);
+        prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
+        if (getppid() == 1) _exit(1);
+
+        std::string applier_error;
+        bool ok = true;
+        if (setns(app_mount_ns_fd, CLONE_NEWNS) != 0) {
+            applier_error = ErrnoMessage("setns final app mount namespace");
+            ok = false;
+        } else {
+            // Do not unshare here. The app's final namespace must be the one
+            // receiving the mounts; a second unshare would only modify a
+            // private clone and leave the target app unchanged.
+            struct stat fd_st {};
+            struct stat current_st {};
+            if (fstat(app_mount_ns_fd, &fd_st) != 0 ||
+                stat("/proc/self/ns/mnt", &current_st) != 0 ||
+                fd_st.st_ino != current_st.st_ino) {
+                applier_error = "joined mount namespace does not match supplied FD";
+                ok = false;
+            } else {
+                std::fprintf(stderr,
+                             "nsmount-applier: applying space %s to final namespace "
+                             "inode=%llu for %s\n",
+                             space_id.c_str(),
+                             static_cast<unsigned long long>(fd_st.st_ino),
+                             access_hint.package_name.c_str());
+                ok = ApplyMounts(config_.data_root, space_id, specs, access_hint,
+                                 applier_error);
+            }
+        }
+        close(app_mount_ns_fd);
+        WriteHolderStatus(status_fd, ok, applier_error);
+        close(status_fd);
+        _exit(ok ? 0 : 1);
+    }
+
+    close(status_pipe[1]);
+    std::string applier_error;
+    const bool applied = ReadHolderStatus(status_pipe[0],
+                                          config_.holder_start_timeout_ms,
+                                          applier_error);
+    close(status_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!applied) {
+        error = "space '" + space_id + "': " + applier_error;
+        return false;
+    }
+    return true;
+}
+
 bool NamespaceManager::GetNamespace(const std::string& space_id,
                                     const AppAccessHint& access_hint,
                                     int app_mount_ns_fd, int& out_fd,

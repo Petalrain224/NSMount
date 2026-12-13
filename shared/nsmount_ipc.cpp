@@ -129,7 +129,9 @@ bool DecodeRequest(const std::string& payload, Request& out, std::string& error)
         return false;
     }
     if (type != static_cast<uint32_t>(RequestType::kGetNamespace) &&
-        type != static_cast<uint32_t>(RequestType::kPing)) {
+        type != static_cast<uint32_t>(RequestType::kPing) &&
+        type != static_cast<uint32_t>(RequestType::kResolveMapping) &&
+        type != static_cast<uint32_t>(RequestType::kApplyNamespace)) {
         error = "unknown IPC request type";
         return false;
     }

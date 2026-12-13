@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Owns persistent namespace-holder processes.
+// Owns namespace application for mapped apps.
 //
-// The daemon still never permanently joins a mount namespace itself. A holder
-// child first joins the requesting app's current mount-namespace FD (when one
-// was supplied), then unshares a private clone and applies that space's
-// mounts.conf. Cloning the requester's view is important: Android builds an
-// app-specific app-data mount tree, so a namespace derived from the daemon's
-// own tree can contain the right-looking path names but the wrong dentries.
+// The normal path no longer returns a holder namespace to the app. The Zygisk
+// post-specialization callback asks the root companion to open the app's final
+// /proc/<pid>/ns/mnt, and the daemon applies the space's mounts.conf in a short
+// lived helper that setns()es into that exact namespace. This is important:
+// Android replaces /data/user with an app-specific tmpfs after
+// preAppSpecialize, so mounts created before that point are hidden.
 //
-// Holders are keyed by space + package/UID and rebuilt when the requesting
-// app's mount namespace changes. This avoids handing one app's private data
-// view to another app that happens to share the same space.
+// The legacy holder API remains available for protocol compatibility, but the
+// Zygisk module now uses kResolveMapping + kApplyNamespace.
 #ifndef NSMOUNT_NAMESPACE_MANAGER_H
 #define NSMOUNT_NAMESPACE_MANAGER_H
 
@@ -47,15 +46,17 @@ public:
     bool ResolvePackage(const std::string& package_name, std::string& out_space,
                         bool& found, std::string& error);
 
-    // Returns an open FD for the held mount namespace of `space_id`. The
-    // caller owns the FD. app_mount_ns_fd is the requesting process's
-    // /proc/self/ns/mnt FD (or -1 if unavailable); the holder clones that
-    // namespace instead of the daemon's. If mounts.conf changed since the
-    // holder was created, the old holder is retired and a new namespace is
-    // built. The access hint supplies the requesting app's data directory and
-    // UID/GID for access=app.
+    // Legacy holder lookup. Retained for protocol compatibility only.
     bool GetNamespace(const std::string& space_id, const AppAccessHint& access_hint,
                       int app_mount_ns_fd, int& out_fd, std::string& error);
+
+    // Applies mounts.conf inside the supplied final app mount namespace. The
+    // mount work happens in a forked helper so the daemon itself never leaves
+    // its own namespace. The helper must not unshare again: doing so would
+    // create yet another namespace and leave the app unchanged.
+    bool ApplyToNamespace(const std::string& space_id,
+                          const AppAccessHint& access_hint,
+                          int app_mount_ns_fd, std::string& error);
 
     void Shutdown();
 

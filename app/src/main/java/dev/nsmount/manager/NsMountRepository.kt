@@ -25,7 +25,8 @@ class NsMountRepository(private val context: Context) {
     private val appsPath = "$dataRoot/apps.conf"
     private val spacesPath = "$dataRoot/spaces"
     private val moduleDir = "/data/adb/modules/nsmount"
-    private val mappedPackagesPath = "$moduleDir/mapped_packages.conf"
+    private val moduleMappedPackagesPath = "$moduleDir/mapped_packages.conf"
+    private val dataRootMappedPackagesPath = "$dataRoot/mapped_packages.conf"
 
     private val spaceIdRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -215,18 +216,50 @@ class NsMountRepository(private val context: Context) {
 
     private fun writeMappedPackagesSnapshot(mappings: List<AppMapping>) {
         val moduleExists = shell.run("test -d ${shellQuote(moduleDir)}")
-        if (!moduleExists.ok) return
+        if (!moduleExists.ok) {
+            throw IllegalStateException("NSMount module directory not found: $moduleDir")
+        }
         val content = buildString {
             mappings.sortedBy { it.packageName }
                 .distinctBy { it.packageName }
                 .forEach { appendLine(it.packageName) }
         }
-        writeFileAtomic(
-            mappedPackagesPath,
-            content,
-            mode = "644",
-            selinuxContext = "u:object_r:system_file:s0",
+        // Write the always-writable data-root copy first so a read-only or
+        // restricted module directory cannot leave the fallback stale.
+        val snapshotPaths = listOf(dataRootMappedPackagesPath, moduleMappedPackagesPath)
+
+        val prepare = shell.run(
+            """
+            set -e
+            mkdir -p ${shellQuote(dataRoot)}
+            chown 0:0 ${shellQuote(dataRoot)}
+            chmod 0700 ${shellQuote(dataRoot)}
+            chmod 0755 ${shellQuote(moduleDir)}
+            chown 0:0 ${shellQuote(moduleDir)}
+            if command -v chcon >/dev/null 2>&1; then
+              chcon u:object_r:system_file:s0 ${shellQuote(moduleDir)} 2>/dev/null || true
+            fi
+            """.trimIndent()
         )
+        requireOk(prepare, "prepare mapped-package snapshot directory")
+
+        snapshotPaths.forEach { path ->
+            writeFileAtomic(
+                path,
+                content,
+                mode = "644",
+                selinuxContext = "u:object_r:system_file:s0",
+            )
+            // Verification catches a failed rename or a read-only module mount
+            // instead of silently leaving the Zygisk pre-filter with stale data.
+            val verify = shell.run("cat ${shellQuote(path)}")
+            requireOk(verify, "verify mapped-package snapshot $path")
+            if (verify.output != content) {
+                throw IllegalStateException(
+                    "mapped-package snapshot verification failed: $path"
+                )
+            }
+        }
     }
 
     private fun writeFileAtomic(

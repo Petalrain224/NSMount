@@ -28,8 +28,9 @@ enum class RequestType : uint32_t {
     // Legacy held-namespace lookup kept for protocol compatibility.
     kGetNamespace = 1,
     kPing = 2,
-    // Authoritative apps.conf lookup. Used before specialization so unmapped
-    // packages never perform any companion or namespace work.
+    // Authoritative apps.conf lookup resolved by the root daemon before app
+    // specialization. Unmapped packages receive kNotFound and perform no
+    // namespace or mount work.
     kResolveMapping = 3,
     // Apply mounts to the final namespace FD supplied by the root companion.
     kApplyNamespace = 4,

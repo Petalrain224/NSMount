@@ -8,10 +8,9 @@
 // tmpfs and per-app data bind mounts) after preAppSpecialize, so mounts created
 // earlier are hidden by that later Android mount work.
 //
-// The pre phase:
-//   1. checks a readable mapped-package snapshot before touching the companion;
-//   2. asks the root companion to re-check apps.conf authoritatively; and
-//   3. passes the companion one end of a private control socket.
+// The pre phase asks the root companion and daemon to check apps.conf
+// authoritatively and passes the companion one end of a private control socket.
+// The zygote-domain process never reads the root-only configuration itself.
 //
 // The post phase writes a single "ready" byte on that socket. The root
 // companion then opens /proc/<pid>/ns/mnt for the same process and asks the
@@ -19,7 +18,6 @@
 // The app blocks until the apply has completed, so no app code can run before
 // its mounts are visible.
 #include <android/log.h>
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
@@ -28,7 +26,6 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -41,8 +38,6 @@
 namespace {
 
 constexpr const char* kLogTag = "NSMount";
-constexpr const char* kMappedPackagesFile = "mapped_packages.conf";
-constexpr size_t kMaxSnapshotBytes = 1024 * 1024;
 constexpr int kPostSignalTimeoutMs = 60000;
 constexpr int kApplyReplyTimeoutMs = 30000;
 constexpr uint32_t kMaxApplyDetailBytes = 65536;
@@ -100,138 +95,6 @@ bool SendErrorResponse(int socket_fd, nsmount::IpcStatus status) {
     std::string error;
     return nsmount::SendResponseWithFd(
         socket_fd, nsmount::EncodeResponse(status, ""), -1, error);
-}
-
-// Reads and validates one mapped-package snapshot source. The snapshot is a
-// fast negative filter only; the root daemon still re-reads apps.conf before
-// authorizing any mount work.
-bool ReadSnapshot(int fd, const std::string& source, std::string& text) {
-    struct stat st {};
-    if (fstat(fd, &st) != 0) {
-        Log(ANDROID_LOG_WARN, "mapped-package snapshot fstat failed for " + source +
-                                  ": " + strerror(errno));
-        return false;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        Log(ANDROID_LOG_WARN, "mapped-package snapshot is not a regular file: " + source);
-        return false;
-    }
-
-    text.clear();
-    char buffer[4096];
-    while (true) {
-        const ssize_t count = read(fd, buffer, sizeof(buffer));
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0) {
-            Log(ANDROID_LOG_WARN, "read mapped-package snapshot failed for " + source +
-                                      ": " + strerror(errno));
-            return false;
-        }
-        if (count == 0) break;
-        if (text.size() + static_cast<size_t>(count) > kMaxSnapshotBytes) {
-            Log(ANDROID_LOG_WARN, "mapped-package snapshot is too large: " + source);
-            return false;
-        }
-        text.append(buffer, static_cast<size_t>(count));
-    }
-    return true;
-}
-
-bool SnapshotContainsPackage(const std::string& text, const std::string& package) {
-    size_t offset = 0;
-    while (offset <= text.size()) {
-        const size_t newline = text.find('\n', offset);
-        const size_t end = newline == std::string::npos ? text.size() : newline;
-        size_t begin = offset;
-        size_t line_end = end;
-        while (begin < line_end &&
-               isspace(static_cast<unsigned char>(text[begin]))) {
-            ++begin;
-        }
-        while (line_end > begin &&
-               isspace(static_cast<unsigned char>(text[line_end - 1]))) {
-            --line_end;
-        }
-        if (begin < line_end && text[begin] != '#') {
-            size_t token_end = begin;
-            while (token_end < line_end &&
-                   !isspace(static_cast<unsigned char>(text[token_end]))) {
-                ++token_end;
-            }
-            if (text.compare(begin, token_end - begin, package) == 0 &&
-                token_end - begin == package.size()) {
-                return true;
-            }
-        }
-        if (newline == std::string::npos) break;
-        offset = newline + 1;
-    }
-    return false;
-}
-
-bool PackageInSnapshotSource(int fd, const std::string& source,
-                             const std::string& package) {
-    std::string text;
-    if (!ReadSnapshot(fd, source, text)) return false;
-    if (!SnapshotContainsPackage(text, package)) return false;
-    Log(ANDROID_LOG_INFO, "mapped-package snapshot hit package=" + package +
-                              " source=" + source);
-    return true;
-}
-
-// The module directory is readable by zygote during preAppSpecialize, which is
-// why Api::getModuleDir is preferred. Some Zygisk implementations do not expose
-// getModuleDir() or reject access through its directory descriptor, so also try
-// the known absolute snapshot locations. A readable source that contains the
-// package is enough to continue to the authoritative daemon check.
-bool PackageInMappedSnapshot(zygisk::Api* api, const std::string& package) {
-    bool read_any_source = false;
-    if (api != nullptr) {
-        const int dir_fd = api->getModuleDir();
-        if (dir_fd >= 0) {
-            const int fd = openat(dir_fd, kMappedPackagesFile,
-                                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-            const int open_errno = errno;
-            close(dir_fd);
-            if (fd >= 0) {
-                read_any_source = true;
-                const bool hit = PackageInSnapshotSource(
-                    fd, std::string("module-dir/") + kMappedPackagesFile, package);
-                close(fd);
-                if (hit) return true;
-            } else {
-                Log(ANDROID_LOG_WARN,
-                    std::string("cannot read mapped-package snapshot from module directory: ") +
-                        strerror(open_errno));
-            }
-        } else {
-            Log(ANDROID_LOG_WARN,
-                "cannot get module directory for mapped-package snapshot");
-        }
-    }
-
-    static constexpr const char* kFallbackSnapshots[] = {
-        "/data/adb/modules/nsmount/mapped_packages.conf",
-        "/data/adb/modules_update/nsmount/mapped_packages.conf",
-        "/data/adb/nsmount/mapped_packages.conf",
-    };
-    for (const char* path : kFallbackSnapshots) {
-        const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        const int open_errno = errno;
-        if (fd < 0) {
-            Log(ANDROID_LOG_WARN, std::string("cannot read mapped-package snapshot ") +
-                                      path + ": " + strerror(open_errno));
-            continue;
-        }
-        read_any_source = true;
-        const bool hit = PackageInSnapshotSource(fd, path, package);
-        close(fd);
-        if (hit) return true;
-    }
-
-    Log(ANDROID_LOG_INFO, "mapped-package snapshot miss package=" + package +
-                              (read_any_source ? " (source readable)" : " (no readable source)"));
-    return false;
 }
 
 bool WriteControlReply(int fd, bool ok, const std::string& detail) {
@@ -299,13 +162,6 @@ public:
         if (package.empty()) {
             Log(ANDROID_LOG_WARN, "cannot determine package name for uid " +
                                       std::to_string(uid));
-            return;
-        }
-
-        // Do not even connect the root companion for packages that are not in
-        // the mapping snapshot. This keeps unmapped processes free of NSMount
-        // IPC, namespace, and mount activity.
-        if (!PackageInMappedSnapshot(api_, package)) {
             return;
         }
 

@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NSMount Manager</string>
+    <string name="app_subtitle">命名空间挂载管理器</string>
+
+    <string name="section_runtime_status">运行状态</string>
+    <string name="status_loading">正在读取运行状态…</string>
+    <string name="status_root">Root 权限</string>
+    <string name="status_module_installed">模块已安装</string>
+    <string name="status_daemon_running">daemon 运行中</string>
+    <string name="status_daemon_pid">PID: %1$s</string>
+    <string name="status_ok">正常</string>
+    <string name="status_unavailable">不可用</string>
+    <string name="action_refresh">刷新</string>
+    <string name="action_start_daemon">启动 daemon</string>
+    <string name="action_stop_daemon">停止 daemon</string>
+    <string name="action_view_log">查看日志</string>
+    <string name="action_close">关闭</string>
+    <string name="action_close_log">关闭日志</string>
+
+    <string name="banner_error_title">操作失败</string>
+    <string name="banner_message_title">提示</string>
+    <string name="log_empty">日志为空</string>
+
+    <string name="section_spaces">挂载空间</string>
+    <string name="spaces_help">每个 space 拥有独立的挂载视图。应用只有出现在下方映射中才会进入对应命名空间。</string>
+    <string name="space_id_label">space-id</string>
+    <string name="action_create">创建</string>
+    <string name="no_spaces_hint">还没有 space。输入 space-id 创建第一个挂载命名空间。</string>
+    <string name="space_editing">正在编辑挂载配置</string>
+    <string name="space_tap_to_edit">点击编辑挂载配置</string>
+    <string name="action_selected">已选择</string>
+    <string name="action_edit">编辑</string>
+    <string name="action_delete">删除</string>
+    <string name="action_cancel">取消</string>
+
+    <string name="delete_space_title">删除 space？</string>
+    <string name="delete_space_message">将删除 space“%1$s”、其 mounts.conf，并移除指向它的应用映射。正在使用该空间的已启动应用需要强制停止，daemon 会在下次请求时按新配置重建 holder。</string>
+
+    <string name="section_mount_config">挂载配置 · %1$s</string>
+    <string name="mount_config_help">每行一条：bind &lt;source&gt; &lt;target&gt; [options] 或 tmpfs &lt;target&gt; &lt;size&gt; [options]。路径不能含空格。</string>
+    <string name="mounts_conf_label">mounts.conf</string>
+    <string name="access_app_warning">access=app 会递归修改挂载树的所有者、权限和 SELinux 标签，仅在你明确需要时使用。</string>
+    <string name="action_save_mount_config">保存挂载配置</string>
+
+    <string name="section_app_mappings">应用映射</string>
+    <string name="app_mappings_help">映射由 root daemon 最终判定；未映射应用不会获得 namespace FD，也不会创建任何 NSMount 挂载。修改映射后请强制停止目标应用再重新启动。</string>
+    <string name="select_app_label">选择应用</string>
+    <string name="select_installed_app">选择已安装应用</string>
+    <string name="select_app_title">选择应用</string>
+    <string name="target_space_label">目标 space</string>
+    <string name="select_space">选择 space</string>
+    <string name="action_save_app_mapping">保存应用映射</string>
+    <string name="no_mappings_hint">apps.conf 当前为空。</string>
+    <string name="mapping_to_space">→ %1$s</string>
+
+    <string name="footer_note">所有配置写入都需要 root。已有进程不会自动迁移，修改后必须强制停止目标应用并重新启动。</string>
+
+    <string name="message_space_deleted">已删除 space：%1$s</string>
+    <string name="message_daemon_start_command_sent">daemon 启动命令已执行</string>
+    <string name="message_daemon_stopped">daemon 已停止，所有 holder 命名空间已释放</string>
+    <string name="message_space_created">已创建 space：%1$s</string>
+    <string name="message_mounts_saved">已保存 %1$s/mounts.conf；已启动的应用需强制停止后才会进入新配置。</string>
+    <string name="message_mapping_saved">已映射 %1$s → %2$s；请强制停止该应用后重新启动。</string>
+    <string name="message_mapping_deleted">已删除映射：%1$s</string>
+
+    <string name="error_select_app">请选择应用</string>
+    <string name="error_select_space">请选择 space</string>
+    <string name="error_invalid_space_id">无效的 space ID</string>
+    <string name="error_cannot_list_spaces">无法列出 space：%1$s</string>
+    <string name="error_space_already_exists">space 已存在</string>
+    <string name="error_daemon_binary_not_found">未找到 daemon 可执行文件</string>
+    <string name="error_operation_failed">%1$s 失败：%2$s</string>
+    <string name="error_exit_code">退出码 %1$d</string>
+
+    <string name="action_create_space">创建 space</string>
+    <string name="action_delete_space">删除 space</string>
+    <string name="action_read_mounts_conf">读取 mounts.conf</string>
+    <string name="action_read_apps_conf">读取 apps.conf</string>
+    <string name="action_read_daemon_log">读取 daemon 日志</string>
+    <string name="action_prepare_directory">准备目录</string>
+    <string name="action_write_configuration">写入配置</string>
+</resources>

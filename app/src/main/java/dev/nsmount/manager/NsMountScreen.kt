@@ -9,8 +9,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -44,15 +48,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NsMountScreen(repository: NsMountRepository) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf<RuntimeStatus?>(null) }
     var spaces by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -119,7 +128,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                 }
                 if (selectedSpace == space) selectedSpace = null
                 if (newMappingSpace == space) newMappingSpace = ""
-                message = "已删除 space：$space"
+                message = context.getString(R.string.message_space_deleted, space)
                 reloadEverything()
             } catch (failure: Exception) {
                 error = failure.message ?: failure.javaClass.simpleName
@@ -147,12 +156,9 @@ fun NsMountScreen(repository: NsMountRepository) {
     spacePendingDelete?.let { space ->
         AlertDialog(
             onDismissRequest = { spacePendingDelete = null },
-            title = { Text("删除 space？") },
+            title = { Text(stringResource(R.string.delete_space_title)) },
             text = {
-                Text(
-                    "将删除 space“$space”、其 mounts.conf，并移除指向它的应用映射。" +
-                        "正在使用该空间的已启动应用需要强制停止，daemon 会在下次请求时按新配置重建 holder。"
-                )
+                Text(stringResource(R.string.delete_space_message, space))
             },
             confirmButton = {
                 TextButton(
@@ -163,10 +169,10 @@ fun NsMountScreen(repository: NsMountRepository) {
                     colors = ButtonDefaults.textButtonColors(
                         contentColor = MaterialTheme.colorScheme.error,
                     ),
-                ) { Text("删除") }
+                ) { Text(stringResource(R.string.action_delete)) }
             },
             dismissButton = {
-                TextButton(onClick = { spacePendingDelete = null }) { Text("取消") }
+                TextButton(onClick = { spacePendingDelete = null }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }
@@ -178,7 +184,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                     Column {
                         Text("NSMount", fontWeight = FontWeight.SemiBold)
                         Text(
-                            "命名空间挂载管理器",
+                            stringResource(R.string.app_subtitle),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -215,7 +221,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                         error = ""
                         try {
                             repository.startDaemon()
-                            message = "daemon 启动命令已执行"
+                            message = context.getString(R.string.message_daemon_start_command_sent)
                             reloadEverything()
                         } catch (failure: Exception) {
                             error = failure.message ?: failure.javaClass.simpleName
@@ -230,7 +236,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                         error = ""
                         try {
                             repository.stopDaemon()
-                            message = "daemon 已停止，所有 holder 命名空间已释放"
+                            message = context.getString(R.string.message_daemon_stopped)
                             reloadEverything()
                         } catch (failure: Exception) {
                             error = failure.message ?: failure.javaClass.simpleName
@@ -252,18 +258,19 @@ fun NsMountScreen(repository: NsMountRepository) {
 
             logText?.let { log ->
                 SectionCard("daemon.log") {
+                    val emptyLogText = stringResource(R.string.log_empty)
                     Text(
-                        text = log.ifBlank { "日志为空" },
+                        text = log.ifBlank { emptyLogText },
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    TextButton(onClick = { logText = null }) { Text("关闭日志") }
+                    TextButton(onClick = { logText = null }) { Text(stringResource(R.string.action_close_log)) }
                 }
             }
 
-            SectionCard("挂载空间") {
+            SectionCard(stringResource(R.string.section_spaces)) {
                 Text(
-                    "每个 space 拥有独立的挂载视图。应用只有出现在下方映射中才会进入对应命名空间。",
+                    stringResource(R.string.spaces_help),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -275,7 +282,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                     OutlinedTextField(
                         value = newSpaceId,
                         onValueChange = { newSpaceId = it.trim() },
-                        label = { Text("space-id") },
+                        label = { Text(stringResource(R.string.space_id_label)) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
@@ -286,7 +293,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                                 error = ""
                                 try {
                                     repository.createSpace(newSpaceId)
-                                    message = "已创建 space：$newSpaceId"
+                                    message = context.getString(R.string.message_space_created, newSpaceId)
                                     selectedSpace = newSpaceId
                                     newSpaceId = ""
                                     reloadEverything()
@@ -298,11 +305,11 @@ fun NsMountScreen(repository: NsMountRepository) {
                             }
                         },
                         enabled = newSpaceId.isNotBlank() && !busy,
-                    ) { Text("创建") }
+                    ) { Text(stringResource(R.string.action_create)) }
                 }
 
                 if (spaces.isEmpty()) {
-                    EmptyHint("还没有 space。输入 space-id 创建第一个挂载命名空间。")
+                    EmptyHint(stringResource(R.string.no_spaces_hint))
                 } else {
                     spaces.forEach { space ->
                         val selected = selectedSpace == space
@@ -340,20 +347,20 @@ fun NsMountScreen(repository: NsMountRepository) {
                                 ) {
                                     Text(space, style = MaterialTheme.typography.titleSmall)
                                     Text(
-                                        if (selected) "正在编辑挂载配置" else "点击编辑挂载配置",
+                                        if (selected) stringResource(R.string.space_editing) else stringResource(R.string.space_tap_to_edit),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                                 TextButton(onClick = { selectedSpace = space }) {
-                                    Text(if (selected) "已选择" else "编辑")
+                                    Text(if (selected) stringResource(R.string.action_selected) else stringResource(R.string.action_edit))
                                 }
                                 TextButton(
                                     onClick = { spacePendingDelete = space },
                                     colors = ButtonDefaults.textButtonColors(
                                         contentColor = MaterialTheme.colorScheme.error,
                                     ),
-                                ) { Text("删除") }
+                                ) { Text(stringResource(R.string.action_delete)) }
                             }
                         }
                     }
@@ -361,16 +368,16 @@ fun NsMountScreen(repository: NsMountRepository) {
             }
 
             selectedSpace?.let { space ->
-                SectionCard("挂载配置 · $space") {
+                SectionCard(stringResource(R.string.section_mount_config, space)) {
                     Text(
-                        "每行一条：bind <source> <target> [options] 或 tmpfs <target> <size> [options]。路径不能含空格。",
+                        stringResource(R.string.mount_config_help),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedTextField(
                         value = mountsText,
                         onValueChange = { mountsText = it },
-                        label = { Text("mounts.conf") },
+                        label = { Text(stringResource(R.string.mounts_conf_label)) },
                         minLines = 7,
                         maxLines = 14,
                         textStyle = MaterialTheme.typography.bodySmall.copy(
@@ -379,7 +386,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        "access=app 会递归修改挂载树的所有者、权限和 SELinux 标签，仅在你明确需要时使用。",
+                        stringResource(R.string.access_app_warning),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -390,7 +397,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                                 error = ""
                                 try {
                                     repository.writeMountsConf(space, mountsText)
-                                    message = "已保存 $space/mounts.conf；已启动的应用需强制停止后才会进入新配置。"
+                                    message = context.getString(R.string.message_mounts_saved, space)
                                     reloadEverything()
                                 } catch (failure: Exception) {
                                     error = failure.message ?: failure.javaClass.simpleName
@@ -401,63 +408,62 @@ fun NsMountScreen(repository: NsMountRepository) {
                         },
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("保存挂载配置") }
+                    ) { Text(stringResource(R.string.action_save_mount_config)) }
                 }
             }
 
-            SectionCard("应用映射") {
+            SectionCard(stringResource(R.string.section_app_mappings)) {
                 Text(
-                    "映射由 root daemon 最终判定；未映射应用不会获得 namespace FD，也不会创建任何 NSMount 挂载。修改映射后请强制停止目标应用再重新启动。",
+                    stringResource(R.string.app_mappings_help),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                Text("选择应用", style = MaterialTheme.typography.labelMedium)
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = { appMenuExpanded = true },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = installedApps.isNotEmpty() && !busy,
-                    ) {
-                        Text(
-                            text = installedApps.firstOrNull { it.packageName == newMappingPackage }
-                                ?.let { "${it.label} · ${it.packageName}" }
-                                ?: "选择已安装应用",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = appMenuExpanded,
-                        onDismissRequest = { appMenuExpanded = false },
-                    ) {
-                        installedApps.forEach { app ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (app.label == app.packageName) app.packageName
-                                        else "${app.label} · ${app.packageName}",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                                onClick = {
-                                    newMappingPackage = app.packageName
-                                    appMenuExpanded = false
-                                },
-                            )
-                        }
-                    }
+                Text(stringResource(R.string.select_app_label), style = MaterialTheme.typography.labelMedium)
+                val selectedApp = installedApps.firstOrNull {
+                    it.packageName == newMappingPackage
+                }
+                val selectedAppText = if (selectedApp != null) {
+                    appDisplayName(selectedApp)
+                } else {
+                    stringResource(R.string.select_installed_app)
+                }
+                OutlinedButton(
+                    onClick = { appMenuExpanded = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = installedApps.isNotEmpty() && !busy,
+                ) {
+                    Text(
+                        text = selectedAppText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (appMenuExpanded) {
+                    AppSelectionDialog(
+                        apps = installedApps,
+                        selectedPackage = newMappingPackage,
+                        onSelect = { app ->
+                            newMappingPackage = app.packageName
+                            appMenuExpanded = false
+                        },
+                        onDismiss = { appMenuExpanded = false },
+                    )
                 }
 
-                Text("目标 space", style = MaterialTheme.typography.labelMedium)
+                Text(stringResource(R.string.target_space_label), style = MaterialTheme.typography.labelMedium)
                 Box(modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = { spaceMenuExpanded = true },
                         modifier = Modifier.fillMaxWidth(),
                         enabled = spaces.isNotEmpty() && !busy,
                     ) {
-                        Text(newMappingSpace.ifBlank { "选择 space" })
+                        val spaceSelectionText = if (newMappingSpace.isBlank()) {
+                            stringResource(R.string.select_space)
+                        } else {
+                            newMappingSpace
+                        }
+                        Text(spaceSelectionText)
                     }
                     DropdownMenu(
                         expanded = spaceMenuExpanded,
@@ -481,14 +487,14 @@ fun NsMountScreen(repository: NsMountRepository) {
                             busy = true
                             error = ""
                             try {
-                                require(newMappingPackage.isNotBlank()) { "请选择应用" }
-                                require(newMappingSpace.isNotBlank()) { "请选择 space" }
+                                require(newMappingPackage.isNotBlank()) { context.getString(R.string.error_select_app) }
+                                require(newMappingSpace.isNotBlank()) { context.getString(R.string.error_select_space) }
                                 val updated = mappings
                                     .filterNot { it.packageName == newMappingPackage } +
                                     AppMapping(newMappingPackage, newMappingSpace)
                                 repository.writeApps(updated)
                                 mappings = repository.readApps()
-                                message = "已映射 $newMappingPackage → $newMappingSpace；请强制停止该应用后重新启动。"
+                                message = context.getString(R.string.message_mapping_saved, newMappingPackage, newMappingSpace)
                             } catch (failure: Exception) {
                                 error = failure.message ?: failure.javaClass.simpleName
                             } finally {
@@ -499,10 +505,10 @@ fun NsMountScreen(repository: NsMountRepository) {
                     enabled = !busy && newMappingPackage.isNotBlank() &&
                         newMappingSpace.isNotBlank() && spaces.isNotEmpty(),
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("保存应用映射") }
+                ) { Text(stringResource(R.string.action_save_app_mapping)) }
 
                 if (mappings.isEmpty()) {
-                    EmptyHint("apps.conf 当前为空。")
+                    EmptyHint(stringResource(R.string.no_mappings_hint))
                 } else {
                     HorizontalDivider()
                     mappings.forEach { mapping ->
@@ -518,7 +524,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    "→ ${mapping.spaceId}",
+                                    stringResource(R.string.mapping_to_space, mapping.spaceId),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (mapping.spaceId in spaces) {
                                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -539,7 +545,7 @@ fun NsMountScreen(repository: NsMountRepository) {
                                                 }
                                             )
                                             mappings = repository.readApps()
-                                            message = "已删除映射：${mapping.packageName}"
+                                            message = context.getString(R.string.message_mapping_deleted, mapping.packageName)
                                         } catch (failure: Exception) {
                                             error = failure.message ?: failure.javaClass.simpleName
                                         } finally {
@@ -551,14 +557,14 @@ fun NsMountScreen(repository: NsMountRepository) {
                                 colors = ButtonDefaults.textButtonColors(
                                     contentColor = MaterialTheme.colorScheme.error,
                                 ),
-                            ) { Text("删除") }
+                            ) { Text(stringResource(R.string.action_delete)) }
                         }
                     }
                 }
             }
 
             Text(
-                "所有配置写入都需要 root。已有进程不会自动迁移，修改后必须强制停止目标应用并重新启动。",
+                stringResource(R.string.footer_note),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -575,22 +581,22 @@ private fun StatusCard(
     onStop: () -> Unit,
     onLoadLog: () -> Unit,
 ) {
-    SectionCard("运行状态") {
+    SectionCard(stringResource(R.string.section_runtime_status)) {
         if (status == null) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 CircularProgressIndicator(modifier = Modifier.size(18.dp))
-                Text("正在读取运行状态…")
+                Text(stringResource(R.string.status_loading))
             }
         } else {
-            StatusRow("Root 权限", status.rootAvailable)
-            StatusRow("模块已安装", status.moduleInstalled)
-            StatusRow("daemon 运行中", status.daemonRunning)
+            StatusRow(stringResource(R.string.status_root), status.rootAvailable)
+            StatusRow(stringResource(R.string.status_module_installed), status.moduleInstalled)
+            StatusRow(stringResource(R.string.status_daemon_running), status.daemonRunning)
             if (status.daemonPid.isNotBlank()) {
                 Text(
-                    "PID: ${status.daemonPid}",
+                    stringResource(R.string.status_daemon_pid, status.daemonPid),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -604,12 +610,12 @@ private fun StatusCard(
                     onClick = onRefresh,
                     enabled = !busy,
                     modifier = Modifier.weight(1f),
-                ) { Text("刷新") }
+                ) { Text(stringResource(R.string.action_refresh)) }
                 Button(
                     onClick = onStart,
                     enabled = status.rootAvailable && !busy && !status.daemonRunning,
                     modifier = Modifier.weight(1f),
-                ) { Text("启动 daemon") }
+                ) { Text(stringResource(R.string.action_start_daemon)) }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -619,12 +625,12 @@ private fun StatusCard(
                     onClick = onStop,
                     enabled = status.rootAvailable && !busy && status.daemonRunning,
                     modifier = Modifier.weight(1f),
-                ) { Text("停止 daemon") }
+                ) { Text(stringResource(R.string.action_stop_daemon)) }
                 OutlinedButton(
                     onClick = onLoadLog,
                     enabled = status.rootAvailable && !busy,
                     modifier = Modifier.weight(1f),
-                ) { Text("查看日志") }
+                ) { Text(stringResource(R.string.action_view_log)) }
             }
         }
     }
@@ -645,7 +651,7 @@ private fun StatusRow(label: String, value: Boolean) {
         )
         Text(label, modifier = Modifier.weight(1f))
         Text(
-            if (value) "正常" else "不可用",
+            if (value) stringResource(R.string.status_ok) else stringResource(R.string.status_unavailable),
             style = MaterialTheme.typography.labelMedium,
             color = if (value) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error,
         )
@@ -695,7 +701,7 @@ private fun ErrorBanner(text: String, onDismiss: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                "操作失败",
+                stringResource(R.string.banner_error_title),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
@@ -704,7 +710,7 @@ private fun ErrorBanner(text: String, onDismiss: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_close)) }
         }
     }
 }
@@ -723,7 +729,7 @@ private fun MessageBanner(text: String, onDismiss: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                "提示",
+                stringResource(R.string.banner_message_title),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
@@ -732,7 +738,109 @@ private fun MessageBanner(text: String, onDismiss: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_close)) }
+        }
+    }
+}
+
+
+private fun appDisplayName(app: InstalledApp): String {
+    return if (app.label == app.packageName) {
+        app.packageName
+    } else {
+        "${app.label} · ${app.packageName}"
+    }
+}
+
+@Composable
+private fun AppSelectionDialog(
+    apps: List<InstalledApp>,
+    selectedPackage: String,
+    onSelect: (InstalledApp) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp, vertical = 40.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Card(
+                modifier = Modifier
+                    .widthIn(max = 480.dp)
+                    .fillMaxWidth()
+                    .heightIn(max = 520.dp),
+                shape = MaterialTheme.shapes.extraLarge,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+            ) {
+                Column {
+                    Text(
+                        text = stringResource(R.string.select_app_title),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                    )
+                    HorizontalDivider()
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                    ) {
+                        items(apps, key = { it.packageName }) { app ->
+                            val selected = app.packageName == selectedPackage
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        if (selected) {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        } else {
+                                            Color.Transparent
+                                        }
+                                    )
+                                    .clickable { onSelect(app) }
+                                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = appDisplayName(app),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (selected) {
+                                    Text(
+                                        text = "✓",
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = onDismiss) {
+                            Text(stringResource(R.string.action_cancel))
+                        }
+                    }
+                }
+            }
         }
     }
 }

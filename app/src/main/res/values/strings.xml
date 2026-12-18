@@ -1,4 +1,83 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">NSMount Manager</string>
+    <string name="app_subtitle">Mount namespace manager</string>
+
+    <string name="section_runtime_status">Runtime status</string>
+    <string name="status_loading">Reading runtime status…</string>
+    <string name="status_root">Root access</string>
+    <string name="status_module_installed">Module installed</string>
+    <string name="status_daemon_running">Daemon running</string>
+    <string name="status_daemon_pid">PID: %1$s</string>
+    <string name="status_ok">Available</string>
+    <string name="status_unavailable">Unavailable</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_start_daemon">Start daemon</string>
+    <string name="action_stop_daemon">Stop daemon</string>
+    <string name="action_view_log">View log</string>
+    <string name="action_close">Close</string>
+    <string name="action_close_log">Close log</string>
+
+    <string name="banner_error_title">Operation failed</string>
+    <string name="banner_message_title">Notice</string>
+    <string name="log_empty">Log is empty</string>
+
+    <string name="section_spaces">Mount spaces</string>
+    <string name="spaces_help">Each space has an independent mount view. An app enters its namespace only when it appears in the mappings below.</string>
+    <string name="space_id_label">space-id</string>
+    <string name="action_create">Create</string>
+    <string name="no_spaces_hint">No spaces yet. Enter a space-id to create the first mount namespace.</string>
+    <string name="space_editing">Editing mount config</string>
+    <string name="space_tap_to_edit">Tap to edit mount config</string>
+    <string name="action_selected">Selected</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_cancel">Cancel</string>
+
+    <string name="delete_space_title">Delete space?</string>
+    <string name="delete_space_message">This will delete space “%1$s”, its mounts.conf, and any app mappings that point to it. Running apps using this space must be force-stopped; the daemon will rebuild holders from the new configuration on the next request.</string>
+
+    <string name="section_mount_config">Mount config · %1$s</string>
+    <string name="mount_config_help">One rule per line: bind &lt;source&gt; &lt;target&gt; [options] or tmpfs &lt;target&gt; &lt;size&gt; [options]. Paths cannot contain spaces.</string>
+    <string name="mounts_conf_label">mounts.conf</string>
+    <string name="access_app_warning">access=app recursively changes ownership, permissions, and SELinux labels on the mounted tree. Use it only when explicitly intended.</string>
+    <string name="action_save_mount_config">Save mount config</string>
+
+    <string name="section_app_mappings">App mappings</string>
+    <string name="app_mappings_help">The root daemon makes the final mapping decision. Unmapped apps receive no namespace FD and no NSMount mounts. After changing mappings, force-stop and restart the target app.</string>
+    <string name="select_app_label">Select app</string>
+    <string name="select_installed_app">Select an installed app</string>
+    <string name="select_app_title">Select app</string>
+    <string name="target_space_label">Target space</string>
+    <string name="select_space">Select a space</string>
+    <string name="action_save_app_mapping">Save app mapping</string>
+    <string name="no_mappings_hint">apps.conf is currently empty.</string>
+    <string name="mapping_to_space">→ %1$s</string>
+
+    <string name="footer_note">All configuration writes require root. Running processes do not migrate automatically; after changes, force-stop and restart the target app.</string>
+
+    <string name="message_space_deleted">Deleted space: %1$s</string>
+    <string name="message_daemon_start_command_sent">Daemon start command executed</string>
+    <string name="message_daemon_stopped">Daemon stopped; all holder namespaces have been released</string>
+    <string name="message_space_created">Created space: %1$s</string>
+    <string name="message_mounts_saved">Saved %1$s/mounts.conf. Running apps must be force-stopped before they can enter the new configuration.</string>
+    <string name="message_mapping_saved">Mapped %1$s → %2$s. Force-stop and restart the app.</string>
+    <string name="message_mapping_deleted">Deleted mapping: %1$s</string>
+
+    <string name="error_select_app">Select an app</string>
+    <string name="error_select_space">Select a space</string>
+    <string name="error_invalid_space_id">Invalid space ID</string>
+    <string name="error_cannot_list_spaces">Cannot list spaces: %1$s</string>
+    <string name="error_space_already_exists">Space already exists</string>
+    <string name="error_daemon_binary_not_found">Daemon binary not found</string>
+    <string name="error_operation_failed">%1$s failed: %2$s</string>
+    <string name="error_exit_code">exit %1$d</string>
+
+    <string name="action_create_space">create space</string>
+    <string name="action_delete_space">delete space</string>
+    <string name="action_read_mounts_conf">read mounts.conf</string>
+    <string name="action_read_apps_conf">read apps.conf</string>
+    <string name="action_read_daemon_log">read daemon log</string>
+    <string name="action_prepare_directory">prepare directory</string>
+    <string name="action_write_configuration">write configuration</string>
 </resources>

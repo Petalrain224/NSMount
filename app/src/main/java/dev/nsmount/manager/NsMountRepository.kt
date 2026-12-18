@@ -78,7 +78,14 @@ class NsMountRepository(private val context: Context) {
             exit 0
             """.trimIndent()
         )
-        if (!result.ok) throw IllegalStateException(result.output.ifBlank { "cannot list spaces" })
+        if (!result.ok) {
+            val detail = result.output.trim().ifBlank {
+                context.getString(R.string.error_exit_code, result.exitCode)
+            }
+            throw IllegalStateException(
+                context.getString(R.string.error_cannot_list_spaces, detail)
+            )
+        }
         result.output.lineSequence()
             .map { it.trim() }
             .filter { spaceIdRegex.matches(it) }
@@ -87,7 +94,7 @@ class NsMountRepository(private val context: Context) {
     }
 
     suspend fun createSpace(spaceId: String) = withContext(Dispatchers.IO) {
-        require(spaceIdRegex.matches(spaceId)) { "invalid space id" }
+        requireValidSpaceId(spaceId)
         val dir = "$spacesPath/$spaceId"
         val conf = "$dir/mounts.conf"
         val result = shell.run(
@@ -107,34 +114,37 @@ class NsMountRepository(private val context: Context) {
             chmod 600 ${shellQuote(conf)}
             """.trimIndent()
         )
-        requireOk(result, "create space")
+        if (result.exitCode == 3) {
+            throw IllegalStateException(context.getString(R.string.error_space_already_exists))
+        }
+        requireOk(result, context.getString(R.string.action_create_space))
     }
 
     suspend fun deleteSpace(spaceId: String) = withContext(Dispatchers.IO) {
-        require(spaceIdRegex.matches(spaceId)) { "invalid space id" }
+        requireValidSpaceId(spaceId)
         val result = shell.run(
             """
             set -e
             [ ! -e ${shellQuote("$spacesPath/$spaceId")} ] || rm -rf ${shellQuote("$spacesPath/$spaceId")}
             """.trimIndent()
         )
-        requireOk(result, "delete space")
+        requireOk(result, context.getString(R.string.action_delete_space))
     }
 
     suspend fun readMountsConf(spaceId: String): String = withContext(Dispatchers.IO) {
-        require(spaceIdRegex.matches(spaceId)) { "invalid space id" }
+        requireValidSpaceId(spaceId)
         val path = "$spacesPath/$spaceId/mounts.conf"
         val result = shell.run(
             """
             if [ -f ${shellQuote(path)} ]; then cat ${shellQuote(path)}; fi
             """.trimIndent()
         )
-        requireOk(result, "read mounts.conf")
+        requireOk(result, context.getString(R.string.action_read_mounts_conf))
         result.output
     }
 
     suspend fun writeMountsConf(spaceId: String, content: String) = withContext(Dispatchers.IO) {
-        require(spaceIdRegex.matches(spaceId)) { "invalid space id" }
+        requireValidSpaceId(spaceId)
         mkdirs(spacesPath)
         writeFileAtomic("$spacesPath/$spaceId/mounts.conf", content)
     }
@@ -145,7 +155,7 @@ class NsMountRepository(private val context: Context) {
             if [ -f ${shellQuote(appsPath)} ]; then cat ${shellQuote(appsPath)}; fi
             """.trimIndent()
         )
-        requireOk(result, "read apps.conf")
+        requireOk(result, context.getString(R.string.action_read_apps_conf))
         parseApps(result.output)
     }
 
@@ -161,7 +171,7 @@ class NsMountRepository(private val context: Context) {
             if [ -f ${shellQuote(logPath)} ]; then tail -c 65536 ${shellQuote(logPath)}; fi
             """.trimIndent()
         )
-        requireOk(result, "read daemon log")
+        requireOk(result, context.getString(R.string.action_read_daemon_log))
         result.output
     }
 
@@ -181,7 +191,10 @@ class NsMountRepository(private val context: Context) {
               --log-file ${shellQuote(log)} </dev/null >>${shellQuote(log)} 2>&1 &
             """.trimIndent()
         )
-        requireOk(result, "start daemon")
+        if (result.exitCode == 4) {
+            throw IllegalStateException(context.getString(R.string.error_daemon_binary_not_found))
+        }
+        requireOk(result, context.getString(R.string.action_start_daemon))
     }
 
     suspend fun stopDaemon() = withContext(Dispatchers.IO) {
@@ -193,7 +206,7 @@ class NsMountRepository(private val context: Context) {
             exit 0
             """.trimIndent()
         )
-        requireOk(result, "stop daemon")
+        requireOk(result, context.getString(R.string.action_stop_daemon))
     }
 
     private fun mkdirs(path: String) {
@@ -205,7 +218,7 @@ class NsMountRepository(private val context: Context) {
             chmod 700 ${shellQuote(path)}
             """.trimIndent()
         )
-        requireOk(result, "prepare directory")
+        requireOk(result, context.getString(R.string.action_prepare_directory))
     }
 
     private fun writeFileAtomic(path: String, content: String) {
@@ -226,13 +239,23 @@ class NsMountRepository(private val context: Context) {
             trap - EXIT
             """.trimIndent()
         )
-        requireOk(result, "write configuration")
+        requireOk(result, context.getString(R.string.action_write_configuration))
+    }
+
+    private fun requireValidSpaceId(spaceId: String) {
+        if (!spaceIdRegex.matches(spaceId)) {
+            throw IllegalArgumentException(context.getString(R.string.error_invalid_space_id))
+        }
     }
 
     private fun requireOk(result: RootResult, action: String) {
         if (!result.ok) {
-            val detail = result.output.trim().ifBlank { "exit ${result.exitCode}" }
-            throw IllegalStateException("$action failed: $detail")
+            val detail = result.output.trim().ifBlank {
+                context.getString(R.string.error_exit_code, result.exitCode)
+            }
+            throw IllegalStateException(
+                context.getString(R.string.error_operation_failed, action, detail)
+            )
         }
     }
 

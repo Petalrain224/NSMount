@@ -3,6 +3,11 @@
     <string name="app_name">NSMount Manager</string>
     <string name="app_subtitle">Mount namespace manager</string>
 
+    <string name="language_label">Language</string>
+    <string name="language_system">System default</string>
+    <string name="language_english">English</string>
+    <string name="language_chinese">简体中文</string>
+
     <string name="section_runtime_status">Runtime status</string>
     <string name="status_loading">Reading runtime status…</string>
     <string name="status_root">Root access</string>

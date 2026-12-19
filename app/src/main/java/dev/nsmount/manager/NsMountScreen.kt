@@ -60,7 +60,11 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NsMountScreen(repository: NsMountRepository) {
+fun NsMountScreen(
+    repository: NsMountRepository,
+    selectedLanguage: AppLanguage,
+    onLanguageSelected: (AppLanguage) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf<RuntimeStatus?>(null) }
@@ -204,6 +208,11 @@ fun NsMountScreen(repository: NsMountRepository) {
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            LanguageSelector(
+                selected = selectedLanguage,
+                onSelect = onLanguageSelected,
+            )
+
             if (busy) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
@@ -568,6 +577,44 @@ fun NsMountScreen(repository: NsMountRepository) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun LanguageSelector(
+    selected: AppLanguage,
+    onSelect: (AppLanguage) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.language_label),
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.weight(1f),
+        )
+        Box {
+            OutlinedButton(onClick = { expanded = true }) {
+                Text(stringResource(selected.labelRes))
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+            ) {
+                AppLanguage.entries.forEach { language ->
+                    DropdownMenuItem(
+                        text = { Text(stringResource(language.labelRes)) },
+                        onClick = {
+                            expanded = false
+                            if (language != selected) onSelect(language)
+                        },
+                    )
+                }
+            }
         }
     }
 }

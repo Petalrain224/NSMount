@@ -11,7 +11,10 @@
 // The pre phase asks the root companion and daemon to check apps.conf
 // authoritatively. The companion returns a small anonymous shared-memory page
 // along with the resolve response; the app maps it immediately and closes the
-// FD, so no FD needs to survive zygote specialization.
+// FD, so no FD needs to survive zygote specialization. The companion relabels
+// the memfd as zygote_tmpfs before sending it, because the app receives it
+// while still in the zygote SELinux domain and cannot receive a tmpfs-labeled
+// FD.
 //
 // The post phase sets a release flag in that shared page. The root companion
 // sees it, opens /proc/<pid>/ns/mnt for the same process, and asks the daemon
@@ -28,6 +31,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,6 +54,7 @@ constexpr uint32_t kMaxApplyDetailBytes = 65536;
 constexpr uint32_t kControlMagic = 0x4e534d43u;  // "NSMC"
 constexpr uint32_t kControlVersion = 1u;
 constexpr long kControlPollIntervalNs = 2L * 1000L * 1000L;
+constexpr const char* kZygoteTmpfsSelinuxContext = "u:object_r:zygote_tmpfs:s0";
 
 // One page-shared control block per mapped app process. The app and companion
 // only use atomic flag operations for synchronization; the detail buffer is
@@ -170,6 +175,16 @@ bool CreateSharedControl(int& out_fd, SharedControl** out_block, std::string& er
     __atomic_store_n(&block->apply_done, 0u, __ATOMIC_RELAXED);
     out_fd = fd;
     *out_block = block;
+    return true;
+}
+
+bool RelabelSharedControlForZygote(int fd, std::string& error) {
+    const size_t context_length = strlen(kZygoteTmpfsSelinuxContext);
+    if (fsetxattr(fd, "security.selinux", kZygoteTmpfsSelinuxContext,
+                  context_length, 0) != 0) {
+        error = std::string("fsetxattr security.selinux failed: ") + strerror(errno);
+        return false;
+    }
     return true;
 }
 
@@ -446,6 +461,16 @@ void CompanionHandler(int client) {
         Log(ANDROID_LOG_ERROR, "companion cannot create shared control for " +
                                    request.package_name + ": " + shared_error);
         SendErrorResponse(client, nsmount::IpcStatus::kError);
+        close(client);
+        return;
+    }
+
+    if (!RelabelSharedControlForZygote(shared_fd, shared_error)) {
+        Log(ANDROID_LOG_ERROR, "companion cannot relabel shared control for " +
+                                   request.package_name + ": " + shared_error);
+        SendErrorResponse(client, nsmount::IpcStatus::kError);
+        close(shared_fd);
+        munmap(block, sizeof(SharedControl));
         close(client);
         return;
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.nsmount.manager
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +29,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -47,7 +49,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -82,6 +87,7 @@ fun NsMountScreen(
     var message by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var logText by remember { mutableStateOf<String?>(null) }
+    val logScrollState = rememberScrollState()
     var spacePendingDelete by remember { mutableStateOf<String?>(null) }
 
     suspend fun reloadEverything() {
@@ -194,6 +200,12 @@ fun NsMountScreen(
                         )
                     }
                 },
+                actions = {
+                    LanguageMenu(
+                        selected = selectedLanguage,
+                        onSelect = onLanguageSelected,
+                    )
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
@@ -208,11 +220,6 @@ fun NsMountScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            LanguageSelector(
-                selected = selectedLanguage,
-                onSelect = onLanguageSelected,
-            )
-
             if (busy) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
@@ -271,7 +278,10 @@ fun NsMountScreen(
                     Text(
                         text = log.ifBlank { emptyLogText },
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp)
+                            .verticalScroll(logScrollState),
                     )
                     TextButton(onClick = { logText = null }) { Text(stringResource(R.string.action_close_log)) }
                 }
@@ -582,40 +592,66 @@ fun NsMountScreen(
 }
 
 @Composable
-private fun LanguageSelector(
+private fun LanguageMenu(
     selected: AppLanguage,
     onSelect: (AppLanguage) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = stringResource(R.string.language_label),
-            style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier.weight(1f),
-        )
-        Box {
-            OutlinedButton(onClick = { expanded = true }) {
-                Text(stringResource(selected.labelRes))
-            }
-            DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false },
-            ) {
-                AppLanguage.entries.forEach { language ->
-                    DropdownMenuItem(
-                        text = { Text(stringResource(language.labelRes)) },
-                        onClick = {
-                            expanded = false
-                            if (language != selected) onSelect(language)
-                        },
-                    )
-                }
+    Box {
+        IconButton(
+            onClick = { expanded = true },
+            modifier = Modifier.size(40.dp),
+        ) {
+            GlobeIcon(modifier = Modifier.size(18.dp))
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            AppLanguage.entries.forEach { language ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(language.labelRes)) },
+                    onClick = {
+                        expanded = false
+                        if (language != selected) onSelect(language)
+                    },
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun GlobeIcon(modifier: Modifier = Modifier) {
+    val color = MaterialTheme.colorScheme.onSurface
+    Canvas(modifier = modifier) {
+        val strokeWidth = 1.4.dp.toPx()
+        val radius = size.minDimension / 2f - strokeWidth / 2f
+        val center = Offset(size.width / 2f, size.height / 2f)
+        drawCircle(
+            color = color,
+            radius = radius,
+            center = center,
+            style = Stroke(width = strokeWidth),
+        )
+        drawLine(
+            color = color,
+            start = Offset(center.x, center.y - radius),
+            end = Offset(center.x, center.y + radius),
+            strokeWidth = strokeWidth,
+        )
+        drawLine(
+            color = color,
+            start = Offset(center.x - radius, center.y),
+            end = Offset(center.x + radius, center.y),
+            strokeWidth = strokeWidth,
+        )
+        drawOval(
+            color = color,
+            topLeft = Offset(center.x - radius * 0.45f, center.y - radius),
+            size = Size(radius * 0.9f, radius * 2f),
+            style = Stroke(width = strokeWidth),
+        )
     }
 }
 

@@ -13,32 +13,27 @@ Unmapped apps receive `kNotFound`, no namespace FD, and no NSMount mounts.
 
 - `nsmount-daemon` owns the root-only abstract Unix socket (`@nsmount`) and
   reads `apps.conf` authoritatively on every request.
-- The daemon keeps one resident **space holder** per space. On first use it
-  forks the holder, which joins the zygote mount namespace, unshares space
-  namespace S, makes every mount in S shared, and reports an FD for S back to
-  the daemon. The holder then waits for mount-apply commands over IPC.
 - In Zygisk `preAppSpecialize`, the module resolves the package through the root
-  companion. For a mapped package the daemon returns S's FD. The app calls
-  `setns()` into S, `unshare()`s its own namespace P, and makes P a slave of S.
-  Android may unshare again to P2; P2 remains a slave descendant of S.
-- In `postAppSpecialize`, the app signals the companion and blocks. The companion
-  opens the app's final `/proc/<pid>/ns/mnt` and sends `kApplyNamespace` with
-  that FD to the daemon. The space holder first creates shared tmpfs sources in
-  S (propagated to the app through the slave chain); a short-lived applier then
-  enters the final app namespace and executes `mounts.conf` there. This keeps
-  mounts visible even below Android's per-app mounts. The result is returned to
-  the blocked app.
-- The holder records app PIDs when they start. When it observes a registered app
-  exit and no registered app remains alive, it destroys its space namespace.
-  With multiple apps in one space, later launches replay non-tmpfs commands in
-  their final namespace while reusing the holder's shared tmpfs sources, so
-  tmpfs data is preserved and Android-provided mounts do not hide NSMount mounts.
+  companion. If the package is mapped, the companion creates a shared-memory
+  control page, returns it with the space ID, and waits for the app to reach
+  `postAppSpecialize`. Unmapped packages receive `kNotFound` and return
+  immediately.
+- In `postAppSpecialize`, the app signals readiness through the shared control
+  page and blocks. The companion opens `/proc/<pid>/ns/mnt` for that exact app
+  process and sends `kApplyNamespace` with the final namespace FD to the daemon.
+- The daemon re-resolves the package against `apps.conf`, forks a short-lived
+  applier, and the applier calls `setns()` on the final app mount namespace,
+  verifies that it joined the supplied namespace inode, and applies the
+  space's `mounts.conf` there. It does not `unshare()`, because the app's final
+  namespace must be the one receiving the mounts. The result is returned to the
+  companion and then to the blocked app.
 - The module installs no hooks and requests `DLCLOSE_MODULE_LIBRARY`, so Zygisk
   can unmap the module after specialization instead of leaving its library
   resident in the target.
-- NSMount never performs global unmounts. Mounts live in holder-owned space
-  namespaces and the apps' slave namespaces; they are released when those
-  namespaces are gone.
+- NSMount never performs global unmounts. Mounts live in each app's private
+  mount namespace and are released by the kernel when that namespace is gone.
+  Stopping the daemon stops future apply requests; already-running mapped apps
+  keep their current mounts until they are force-stopped.
 
 ## Configuration
 

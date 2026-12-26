@@ -52,47 +52,25 @@ Zygisk for the requesting launch, read that directory's UID/GID and
 directory is unavailable, NSMount falls back to the request UID/GID and skips
 context copying. This is explicit opt-in and high risk.
 
-### Multi-app spaces and shared tmpfs
+### Final-namespace application
 
-A space has one resident holder in space namespace S. The holder creates the
-shared tmpfs sources under `/mnt/nsmount/spaces/<space-id>/tmpfs/` inside S;
-these mounts are propagated into every app namespace that is a slave of S.
-Each app then binds the shared tmpfs source to its configured target inside its
-own final mount namespace. The tmpfs source is created once and reused, so
-multiple apps in the same space share its data.
+After Android finishes app specialization, the companion sends the app's final
+mount namespace FD to the daemon. The daemon forks a short-lived applier that
+`setns()`es into that namespace and executes the configured commands there.
+This is required because Android creates per-app mounts (for example under
+`/data/user/0/<pkg>`) after `preAppSpecialize`; mounts made anywhere else would
+be hidden behind those app-specific mounts.
 
-Non-tmpfs commands are applied directly inside each app's final mount
-namespace after specialization. This is required because Android creates
-per-app mounts (for example under `/data/user/0/<pkg>`) in the app namespace
-after `preAppSpecialize`; mounts made only in S would be hidden behind those
-app-specific mounts.
+Mountpoints created by NSMount are tracked for the apply and a repeated target
+is detached before remounting, avoiding stacked duplicate mounts. `umount`
+accepts `optional` to ignore an already-absent mount. Each mapped app launch
+runs the full configuration in its own final namespace.
 
-When another app mapped to the same space starts, the configuration is replayed
-in its final namespace so later Android mounts do not overwrite NSMount mounts.
-Mountpoints created by NSMount are tracked per apply and a repeated target is
-detached before remounting, avoiding stacked duplicate mounts. `umount` accepts
-`optional` to ignore an already-absent mount.
-
-## Space holder lifecycle
-
-- The daemon creates one holder per space on first use.
-- The holder joins the zygote mount namespace, unshares S, and makes all mounts
-  in S shared. It reports an FD for S to the daemon.
-- The app receives S through `preAppSpecialize`, enters S with `setns()`, then
-  unshares its own namespace P and makes P a slave of S. Android may unshare
-  again to P2; it remains a descendant/slave of S.
-- After specialization the companion sends the app's final namespace FD to the
-  daemon. The holder prepares shared tmpfs sources in S, then a short-lived
-  applier enters the final app namespace and executes the configured commands
-  there.
-- The holder records the app PIDs registered for its space. Only after it
-  observes a registered app process exit and no other registered app remains
-  alive does it destroy itself.
 
 ## Security boundaries
 
 - The daemon accepts only root peers (`SO_PEERCRED`).
-- An app must be mapped in `apps.conf` before a space namespace FD is returned.
+- An app must be mapped in `apps.conf` before the daemon attaches to its final mount namespace.
 - The app process never reads `apps.conf`; the root daemon is the only
   authority. Unmapped apps receive `kNotFound` and no namespace FD.
 - Bind mounts are verified with source/target `st_dev` and `st_ino`; a mismatch

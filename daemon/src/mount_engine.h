@@ -45,20 +45,19 @@ bool InitializeSharedNamespace(std::string& error);
 // Kept for callers that intentionally want a private namespace.
 bool InitializePrivateNamespace(std::string& error);
 
-// Creates the holder-owned shared tmpfs sources for every tmpfs command in
-// the space namespace S. Existing sources are kept so multiple apps mapped to
-// the same space share the same tmpfs data.
-bool PrepareSharedTmpfsMounts(const std::string& space_id,
-                              const std::vector<MountSpec>& specs,
-                              MountState& shared_state, std::string& error);
-
-// Executes every mounts.conf command inside the app's final mount namespace.
-// tmpfs commands bind the holder-owned shared tmpfs source to the configured
-// target instead of creating an unshared tmpfs.
+// Executes every mounts.conf command inside the holder's shared namespace.
+// When skip_tmpfs is true, tmpfs commands are skipped so data stored in an
+// already-mounted tmpfs is preserved during a multi-app configuration replay.
 bool ApplyMounts(const std::string& data_root, const std::string& space_id,
                  const std::vector<MountSpec>& specs,
                  const AppAccessHint& access_hint, MountState& state,
-                 std::string& error);
+                 bool skip_tmpfs, std::string& error);
+
+// Convenience wrapper used by the final-namespace applier and the legacy
+// holder path: apply every command once with fresh per-namespace mount state.
+bool ApplyMounts(const std::string& data_root, const std::string& space_id,
+                 const std::vector<MountSpec>& specs,
+                 const AppAccessHint& access_hint, std::string& error);
 
 // Resolves UID/GID/SELinux context for the requesting app when it is mapped to
 // the space (otherwise the first mapped app). The exact app_data_dir and

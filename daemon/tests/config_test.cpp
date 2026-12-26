@@ -51,24 +51,80 @@ void TestMountsConf() {
     std::vector<nsmount::MountSpec> specs;
     Expect(nsmount::ParseMountsConf(
                "bind /data/local/tmp/src /mnt/nsmount/src ro,recursive,access=app\n"
-               "tmpfs /mnt/nsmount/cache 64m nosuid,nodev,noexec mode=0770\n",
+               "tmpfs /mnt/nsmount/cache 64m nosuid,nodev,noexec mode=0770\n"
+               "tmpfs /mnt/nsmount/default size=32m\n"
+               "mount /dev/block/example /mnt/nsmount/ext -t ext4 -o ro,nosuid\n"
+               "umount /mnt/nsmount/cache lazy recursive optional\n"
+               "remount /mnt/nsmount/src ro -o noatime\n"
+               "move /mnt/nsmount/a /mnt/nsmount/b\n"
+               "propagate /mnt/nsmount shared\n"
+               "mkdir /mnt/nsmount/dir uid=1000 gid=1000 mode=0770 parents\n"
+               "chown 1000:1000 /mnt/nsmount/dir recursive\n"
+               "chmod 0755 /mnt/nsmount/dir recursive\n"
+               "chcon u:object_r:app_data_file:s0 /mnt/nsmount/dir\n"
+               "exec as=0 echo hello world\n",
                specs, error),
            "valid mounts.conf should parse");
-    Expect(specs.size() == 2, "expected two mount specs");
-    Expect(specs[0].type == nsmount::MountType::kBind && specs[0].read_only &&
-               specs[0].recursive && specs[0].copy_app_access,
-           "bind options should be parsed");
-    Expect(specs[1].type == nsmount::MountType::kTmpfs && specs[1].no_suid &&
-               specs[1].no_dev && specs[1].no_exec && specs[1].has_mode,
-           "tmpfs options should be parsed");
+    Expect(specs.size() == 13, "expected thirteen command specs");
+    if (specs.size() == 13) {
+        Expect(specs[0].type == nsmount::MountType::kBind && specs[0].read_only &&
+                   specs[0].recursive && specs[0].copy_app_access,
+               "bind options should be parsed");
+        Expect(specs[1].type == nsmount::MountType::kTmpfs && specs[1].no_suid &&
+                   specs[1].no_dev && specs[1].no_exec && specs[1].has_mode &&
+                   specs[1].tmpfs_size == "64m",
+               "tmpfs options should be parsed");
+        Expect(specs[2].type == nsmount::MountType::kTmpfs &&
+                   specs[2].tmpfs_size == "32m",
+               "tmpfs default and size= syntax should parse");
+        Expect(specs[3].type == nsmount::MountType::kMount &&
+                   specs[3].fstype == "ext4" &&
+                   specs[3].mount_options == "ro,nosuid",
+               "mount -t/-o should parse");
+        Expect(specs[4].type == nsmount::MountType::kUmount && specs[4].lazy &&
+                   specs[4].recursive && specs[4].optional,
+               "umount flags should parse");
+        Expect(specs[5].type == nsmount::MountType::kRemount && specs[5].read_only &&
+                   specs[5].mount_options == "noatime",
+               "remount options should parse");
+        Expect(specs[6].type == nsmount::MountType::kMove &&
+                   specs[6].source == "/mnt/nsmount/a" &&
+                   specs[6].target == "/mnt/nsmount/b",
+               "move paths should parse");
+        Expect(specs[7].type == nsmount::MountType::kPropagate &&
+                   specs[7].propagate == nsmount::PropagateMode::kShared,
+               "propagate mode should parse");
+        Expect(specs[8].type == nsmount::MountType::kMkdir && specs[8].parents &&
+                   specs[8].uid == 1000 && specs[8].gid == 1000 && specs[8].has_mode,
+               "mkdir options should parse");
+        Expect(specs[9].type == nsmount::MountType::kChown && specs[9].uid == 1000 &&
+                   specs[9].gid == 1000 && specs[9].recursive,
+               "chown should parse");
+        Expect(specs[10].type == nsmount::MountType::kChmod && specs[10].mode == 0755 &&
+                   specs[10].recursive,
+               "chmod should parse");
+        Expect(specs[11].type == nsmount::MountType::kChcon &&
+                   specs[11].selinux_context == "u:object_r:app_data_file:s0",
+               "chcon should parse");
+        Expect(specs[12].type == nsmount::MountType::kExec &&
+                   specs[12].exec_uid == 0 &&
+                   specs[12].command == "echo hello world",
+               "exec command should parse");
+    }
 
-   Expect(!nsmount::ParseMountsConf("bind relative /mnt/x\n", specs, error),
+    Expect(!nsmount::ParseMountsConf("bind relative /mnt/x\n", specs, error),
            "relative bind source must be rejected");
     Expect(!nsmount::ParseMountsConf("tmpfs /mnt/x not-a-size\n", specs, error),
            "invalid tmpfs size must be rejected");
-    Expect(!nsmount::ParseMountsConf(
-               "bind /a /mnt/x\nbind /b /mnt/x\n", specs, error),
-           "duplicate targets must be rejected");
+    Expect(!nsmount::ParseMountsConf("mount /a /mnt/x -o ro\n", specs, error),
+           "mount without -t must be rejected");
+    Expect(!nsmount::ParseMountsConf("propagate /mnt/x bogus\n", specs, error),
+           "invalid propagate mode must be rejected");
+    Expect(nsmount::ParseMountsConf(
+               "bind /a /mnt/x\nremount /mnt/x ro\nbind /b /mnt/x\n",
+               specs, error) &&
+               specs.size() == 3,
+           "repeated targets should be allowed for command sequences");
 }
 
 void TestIpc() {
@@ -156,6 +212,56 @@ void TestIpcFdTransport() {
     close(sockets[1]);
 }
 
+void TestIpcResponseFdList() {
+    int sockets[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
+        Expect(false, "response socketpair should succeed");
+        return;
+    }
+    int first_pipe[2] = {-1, -1};
+    int second_pipe[2] = {-1, -1};
+    if (pipe2(first_pipe, O_CLOEXEC) != 0 || pipe2(second_pipe, O_CLOEXEC) != 0) {
+        Expect(false, "response pipes should be created");
+        close(sockets[0]);
+        close(sockets[1]);
+        return;
+    }
+    std::string error;
+    const std::vector<int> fds = {first_pipe[0], second_pipe[0]};
+    Expect(nsmount::SendResponseWithFds(
+               sockets[0], nsmount::EncodeResponse(nsmount::IpcStatus::kOk, "space"),
+               fds, error),
+           "response with two FDs should send");
+    nsmount::IpcStatus status = nsmount::IpcStatus::kError;
+    std::string space;
+    std::vector<int> received;
+    Expect(nsmount::ReceiveResponseWithFds(sockets[1], status, space, received, error),
+           "response with two FDs should receive");
+    Expect(status == nsmount::IpcStatus::kOk && space == "space" &&
+               received.size() == 2,
+           "response with two FDs should retain payload and FDs");
+    if (received.size() == 2) {
+        struct stat first_st {};
+        struct stat second_st {};
+        struct stat received_first {};
+        struct stat received_second {};
+        Expect(fstat(first_pipe[0], &first_st) == 0 &&
+                   fstat(second_pipe[0], &second_st) == 0 &&
+                   fstat(received[0], &received_first) == 0 &&
+                   fstat(received[1], &received_second) == 0 &&
+                   first_st.st_ino == received_first.st_ino &&
+                   second_st.st_ino == received_second.st_ino,
+               "received response FDs should identify the original pipes");
+    }
+    for (int fd : received) close(fd);
+    close(first_pipe[0]);
+    close(first_pipe[1]);
+    close(second_pipe[0]);
+    close(second_pipe[1]);
+    close(sockets[0]);
+    close(sockets[1]);
+}
+
 }  // namespace
 
 int main() {
@@ -163,6 +269,7 @@ int main() {
     TestMountsConf();
     TestIpc();
     TestIpcFdTransport();
+    TestIpcResponseFdList();
     if (failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

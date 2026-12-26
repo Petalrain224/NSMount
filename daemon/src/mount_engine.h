@@ -5,6 +5,7 @@
 #include <sys/types.h>
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -29,15 +30,28 @@ struct AppAccessHint {
     std::string app_data_dir;
 };
 
-// Called in the newly forked namespace holder. Unshares the mount namespace
-// and makes all propagation private before any mount is created.
+// Tracks mountpoints created by a space holder so a repeated configuration
+// pass can replace them instead of stacking duplicate mounts. The holder keeps
+// one instance for its whole lifetime.
+struct MountState {
+    std::set<std::string> owned_mounts;
+};
+
+// Called in the newly forked space holder after it setns()es into the zygote
+// mount namespace. Unshares S and makes every mount in S shared so mounts
+// created by the holder propagate into app namespaces that are slaves of S.
+bool InitializeSharedNamespace(std::string& error);
+
+// Kept for callers that intentionally want a private namespace.
 bool InitializePrivateNamespace(std::string& error);
 
-// Executes every mount line inside the holder's private mount namespace.
-// Mounts made here are never visible in init/Zygote or another space.
+// Executes every mounts.conf command inside the holder's shared namespace.
+// When skip_tmpfs is true, tmpfs commands are skipped so data stored in an
+// already-mounted tmpfs is preserved during a multi-app configuration replay.
 bool ApplyMounts(const std::string& data_root, const std::string& space_id,
                  const std::vector<MountSpec>& specs,
-                 const AppAccessHint& access_hint, std::string& error);
+                 const AppAccessHint& access_hint, MountState& state,
+                 bool skip_tmpfs, std::string& error);
 
 // Resolves UID/GID/SELinux context for the requesting app when it is mapped to
 // the space (otherwise the first mapped app). The exact app_data_dir and

@@ -137,14 +137,17 @@ void DaemonServer::Run() {
     while (true) {
         int ready = 0;
         do {
-            ready = poll(fds, 2, -1);
+            ready = poll(fds, 2, 500);
         } while (ready < 0 && errno == EINTR);
         if (ready < 0) {
             LogErrno("poll");
             break;
         }
         if (fds[1].revents != 0) break;
-        if (fds[0].revents == 0) continue;
+        if (ready == 0 || fds[0].revents == 0) {
+            manager_.ReapDeadHolders();
+            continue;
+        }
         if ((fds[0].revents & POLLIN) == 0) {
             std::fprintf(stderr, "nsmount-daemon: listener poll error\n");
             break;
@@ -252,27 +255,35 @@ bool DaemonServer::HandleClient(int client_fd) {
     access_hint.package_name = request.package_name;
     access_hint.app_data_dir = request.app_data_dir;
 
-    if (request.type == RequestType::kResolveMapping) {
-        if (!SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kOk, space_id), -1,
-                                error)) {
-            std::fprintf(stderr, "nsmount-daemon: resolve reply failed: %s\n", error.c_str());
+    if (request.type == RequestType::kResolveMapping ||
+        request.type == RequestType::kGetNamespace) {
+        int namespace_fd = -1;
+        if (!manager_.AcquireSpace(space_id, access_hint, request.pid, namespace_fd,
+                                   error)) {
+            SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kError, ""), -1, error);
+            std::fprintf(stderr,
+                         "nsmount-daemon: cannot prepare space %s for %s: %s\n",
+                         space_id.c_str(), request.package_name.c_str(), error.c_str());
             return false;
         }
-        std::fprintf(stderr, "nsmount-daemon: resolved package %s to space %s\n",
-                     request.package_name.c_str(), space_id.c_str());
+        const bool sent = SendResponseWithFd(
+            client_fd, EncodeResponse(IpcStatus::kOk, space_id), namespace_fd, error);
+        close(namespace_fd);
+        if (!sent) {
+            std::fprintf(stderr, "nsmount-daemon: resolve reply failed: %s\n",
+                         error.c_str());
+            return false;
+        }
+        std::fprintf(stderr,
+                     "nsmount-daemon: resolved package %s to space %s and returned "
+                     "space namespace (uid=%d pid=%d)\n",
+                     request.package_name.c_str(), space_id.c_str(),
+                     static_cast<int>(request.uid), static_cast<int>(request.pid));
         return true;
     }
 
     if (request.type == RequestType::kApplyNamespace) {
-        if (app_mount_ns.get() < 0) {
-            SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kBadRequest, ""), -1,
-                               error);
-            std::fprintf(stderr,
-                         "nsmount-daemon: apply request for %s is missing namespace FD\n",
-                         request.package_name.c_str());
-            return false;
-        }
-        if (!manager_.ApplyToNamespace(space_id, access_hint, app_mount_ns.get(), error)) {
+        if (!manager_.ApplyToSpace(space_id, access_hint, error)) {
             SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kError, ""), -1, error);
             std::fprintf(stderr, "nsmount-daemon: cannot apply space %s to %s: %s\n",
                          space_id.c_str(), request.package_name.c_str(), error.c_str());
@@ -284,35 +295,15 @@ bool DaemonServer::HandleClient(int client_fd) {
             return false;
         }
         std::fprintf(stderr,
-                     "nsmount-daemon: applied space %s to final namespace of %s "
+                     "nsmount-daemon: holder applied space %s for %s "
                      "(uid=%d pid=%d)\n",
                      space_id.c_str(), request.package_name.c_str(),
                      static_cast<int>(request.uid), static_cast<int>(request.pid));
         return true;
     }
 
-    // Legacy kGetNamespace path. It is no longer used by the Zygisk module.
-    int namespace_fd = -1;
-    if (!manager_.GetNamespace(space_id, access_hint, app_mount_ns.get(), namespace_fd,
-                               error)) {
-        SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kError, ""), -1, error);
-        std::fprintf(stderr, "nsmount-daemon: cannot prepare space %s: %s\n",
-                     space_id.c_str(), error.c_str());
-        return false;
-    }
-    const bool sent = SendResponseWithFd(
-        client_fd, EncodeResponse(IpcStatus::kOk, space_id), namespace_fd, error);
-    close(namespace_fd);
-    if (!sent) {
-        std::fprintf(stderr, "nsmount-daemon: namespace reply failed: %s\n", error.c_str());
-        return false;
-    }
-    std::fprintf(stderr,
-                 "nsmount-daemon: granted legacy holder space %s to package %s "
-                 "(uid=%d pid=%d)\n",
-                 space_id.c_str(), request.package_name.c_str(),
-                 static_cast<int>(request.uid), static_cast<int>(request.pid));
-    return true;
+    SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kBadRequest, ""), -1, error);
+    return false;
 }
 
 }  // namespace nsmount

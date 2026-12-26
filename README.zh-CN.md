@@ -7,12 +7,12 @@ NSMount 是一个基于 root/Zygisk 的挂载命名空间管理器。一个 **sp
 ## 工作原理
 
 - `nsmount-daemon` 持有仅 root 可访问的抽象 Unix socket（`@nsmount`），并在每次请求时以 `apps.conf` 为唯一权威来源进行判定。
-- 在 Zygisk `preAppSpecialize` 阶段，模块只处理普通应用 UID（10000-19999）。它确定包名，创建私有控制 socketpair，对应用侧 FD 调用 `exemptFd`，连接 root companion，并发送 `kResolveMapping` 及 companion 侧控制 FD。
-- companion 将 `kResolveMapping` 转发给 daemon。若 daemon 返回 `kNotFound`，companion 关闭控制 FD，应用立即返回，不会阻塞，也不会获得 namespace FD。若包已映射，companion 返回 `kOk` 和 space ID，保留控制 FD，并等待应用进入 `postAppSpecialize`。
-- 在 `postAppSpecialize` 阶段，应用写入一个 ready 字节并阻塞等待。companion 随后打开该应用进程的 `/proc/<pid>/ns/mnt`，携带该 namespace FD 向 daemon 发送 `kApplyNamespace`。
-- daemon 再次根据 `apps.conf` 解析包名，fork 一个短生命周期 applier；applier 对应用最终的挂载命名空间调用 `setns()`，校验已加入的 namespace inode 与传入 FD 一致，然后应用该 space 的 `mounts.conf`。这里不会调用 `unshare()`，因为必须让应用最终的命名空间本身接收到挂载。执行结果会先返回给 companion，再返回给阻塞中的应用。
+- daemon 为每个 space 维护一个常驻 **space holder**。首次使用时 fork holder，holder 进入 zygote 挂载命名空间，unshare 出 space 命名空间 S，将 S 中所有挂载点设为 shared，并把 S 的 FD 回报给 daemon；随后通过 IPC 等待挂载命令。
+- 在 Zygisk `preAppSpecialize` 阶段，应用经 root companion 解析包名。已映射应用会从 daemon 获得 S 的 FD，调用 `setns()` 进入 S，再 `unshare()` 出自己的命名空间 P，并使 P 成为 S 的 slave。Android 之后即使再次 unshare 出 P2，P2 仍是 S 的 slave 后代。
+- 在 `postAppSpecialize` 阶段，应用通知 companion 并阻塞。companion 向 daemon 发送 `kApplyNamespace`，daemon 让 space holder 在 S 中执行 `mounts.conf` 命令；shared 传播会把挂载传入应用最终命名空间，随后结果返回阻塞中的应用。
+- holder 在应用启动时记录 PID；只有检测到已记录应用进程退出且已无存活记录时才销毁自身。多个应用共享同一 space 时，后续应用启动会跳过 `tmpfs` 命令重放其余配置，以保留 tmpfs 数据并防止 Android specialization 覆盖 NSMount 挂载。
 - 模块不安装任何 hook，并请求 `DLCLOSE_MODULE_LIBRARY`，使 Zygisk 在 specialization 后卸载模块库，而不是将其留在目标进程中。
-- NSMount 从不执行全局 umount。挂载存在于每个应用的私有挂载命名空间中，并在该命名空间消失后由内核释放。停止 daemon 只会终止后续挂载请求；已经运行的映射应用会保留当前挂载，直到被强制停止。
+- NSMount 从不执行全局 umount。挂载存在于 holder 的 space 命名空间及其 slave 命名空间中，并在命名空间消失后由内核释放。
 
 ## 配置
 
@@ -36,12 +36,21 @@ com.example.other media
 ### `spaces/<space-id>/mounts.conf`
 
 ```conf
-# bind <source> <target> [options...]
 bind /data/local/tmp/nsmount-src /mnt/nsmount/src ro recursive
-
-# tmpfs <target> <size> [options...]
-tmpfs /mnt/nsmount/cache 64m nosuid nodev noexec mode=0770
+tmpfs /mnt/nsmount/cache size=64m nosuid nodev noexec mode=0770
+mount none /mnt/nsmount/tmp -t tmpfs -o size=32m
+umount /mnt/nsmount/old lazy optional
+remount /mnt/nsmount/src ro
+move /mnt/nsmount/a /mnt/nsmount/b
+propagate /mnt/nsmount shared
+mkdir /mnt/nsmount/dir uid=1000 gid=1000 mode=0770 parents
+chown 1000:1000 /mnt/nsmount/dir recursive
+chmod 0755 /mnt/nsmount/dir recursive
+chcon u:object_r:app_data_file:s0 /mnt/nsmount/dir
+exec as=0 echo ready
 ```
+
+完整命令与选项见 [docs/configuration.md](docs/configuration.md)。`exec` 通过 `/system/bin/sh` 执行命令。
 
 路径必须是绝对路径，不能包含空白，不能是 `/`，也不能包含 `..`。末尾和重复的斜杠会被规范化。选项可以用空白或逗号分隔。`/data/data` 这类中间符号链接会被跟随，但最终目标本身不能是符号链接。
 
@@ -56,7 +65,7 @@ tmpfs /mnt/nsmount/cache 64m nosuid nodev noexec mode=0770
 
 `access=app` 和 `context=auto|app` 使用 Zygisk 为本次启动上报的精确 `app_data_dir`，读取该目录的 UID/GID 和 `security.selinux` 上下文，然后**递归修改挂载树**。如果目录不可用，NSMount 会回退到请求中的 UID/GID，并跳过上下文复制。这是显式启用的高风险功能。除非请求，bind 挂载不会复制所有者信息。
 
-每次映射应用启动，都会在其最终挂载命名空间中应用 space 的挂载规则。因此，`access=app` 和 `context=auto|app` 会针对本次请求自己的数据目录和 UID/GID 解析；即使共享同一套规则，映射到同一 space 的不同应用也会得到相互隔离的结果。
+挂载在 space 的共享命名空间 S 中执行，并通过 shared/slave 传播进入应用的最终命名空间。同一 space 的后续应用启动时会跳过 `tmpfs` 命令重放其余配置；NSMount 会记录自己创建的挂载点，重放前先卸载旧挂载以避免重复堆叠。`umount` 支持 `optional` 以忽略已经不存在挂载点。
 
 daemon 会在每次请求时重新读取 `apps.conf` 和 `mounts.conf`。配置修改会在下一次启动映射应用时生效；已经运行的应用会保留旧命名空间，直到被强制停止。
 

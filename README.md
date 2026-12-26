@@ -13,31 +13,29 @@ Unmapped apps receive `kNotFound`, no namespace FD, and no NSMount mounts.
 
 - `nsmount-daemon` owns the root-only abstract Unix socket (`@nsmount`) and
   reads `apps.conf` authoritatively on every request.
-- In Zygisk `preAppSpecialize`, the module only handles normal app UIDs
-  (10000-19999). It determines the package name, creates a private control
-  socketpair, exempts the app-side FD, connects to the root companion, and
-  sends `kResolveMapping` together with the companion-side control FD.
-- The companion forwards `kResolveMapping` to the daemon. If the daemon replies
-  `kNotFound`, the companion closes the control FD and the app returns
-  immediately without blocking or receiving a namespace FD. If the package is
-  mapped, the companion returns `kOk` and the space ID, keeps the control FD,
-  and waits for the app to reach `postAppSpecialize`.
-- In `postAppSpecialize`, the app writes a ready byte and blocks. The companion
-  then opens `/proc/<pid>/ns/mnt` for that exact app process and sends
-  `kApplyNamespace` with the namespace FD to the daemon.
-- The daemon re-resolves the package against `apps.conf`, forks a short-lived
-  applier, and the applier calls `setns()` on the final app mount namespace,
-  verifies that it joined the supplied namespace inode, and applies the
-  space's `mounts.conf`. It does not `unshare()`, because the app's final
-  namespace must be the one receiving the mounts. The result is returned to the
-  companion and then to the blocked app.
+- The daemon keeps one resident **space holder** per space. On first use it
+  forks the holder, which joins the zygote mount namespace, unshares space
+  namespace S, makes every mount in S shared, and reports an FD for S back to
+  the daemon. The holder then waits for mount-apply commands over IPC.
+- In Zygisk `preAppSpecialize`, the module resolves the package through the root
+  companion. For a mapped package the daemon returns S's FD. The app calls
+  `setns()` into S, `unshare()`s its own namespace P, and makes P a slave of S.
+  Android may unshare again to P2; P2 remains a slave descendant of S.
+- In `postAppSpecialize`, the app signals the companion and blocks. The companion
+  sends `kApplyNamespace` to the daemon, which asks the space holder to run the
+  space's `mounts.conf` commands in S. Shared propagation delivers the mounts to
+  the app's final namespace; the result is returned to the blocked app.
+- The holder records app PIDs when they start. When it observes a registered app
+  exit and no registered app remains alive, it destroys its space namespace.
+  With multiple apps in one space, later launches replay the configuration while
+  skipping `tmpfs` commands, preserving tmpfs data and reasserting mounts that
+  Android specialization may have covered.
 - The module installs no hooks and requests `DLCLOSE_MODULE_LIBRARY`, so Zygisk
   can unmap the module after specialization instead of leaving its library
   resident in the target.
-- NSMount never performs global unmounts. Mounts live in each app's private
-  mount namespace and are released by the kernel when that namespace is gone.
-  Stopping the daemon stops future apply requests; already-running mapped apps
-  keep their current mounts until they are force-stopped.
+- NSMount never performs global unmounts. Mounts live in holder-owned space
+  namespaces and the apps' slave namespaces; they are released when those
+  namespaces are gone.
 
 ## Configuration
 
@@ -61,38 +59,23 @@ Rules:
 ### `spaces/<space-id>/mounts.conf`
 
 ```conf
-# bind <source> <target> [options...]
 bind /data/local/tmp/nsmount-src /mnt/nsmount/src ro recursive
-
-# tmpfs <target> <size> [options...]
-tmpfs /mnt/nsmount/cache 64m nosuid nodev noexec mode=0770
+tmpfs /mnt/nsmount/cache size=64m nosuid nodev noexec mode=0770
+mount none /mnt/nsmount/tmp -t tmpfs -o size=32m
+umount /mnt/nsmount/old lazy optional
+remount /mnt/nsmount/src ro
+move /mnt/nsmount/a /mnt/nsmount/b
+propagate /mnt/nsmount shared
+mkdir /mnt/nsmount/dir uid=1000 gid=1000 mode=0770 parents
+chown 1000:1000 /mnt/nsmount/dir recursive
+chmod 0755 /mnt/nsmount/dir recursive
+chcon u:object_r:app_data_file:s0 /mnt/nsmount/dir
+exec as=0 echo ready
 ```
 
-Paths must be absolute, contain no whitespace, may not be `/`, and may not
-contain `..`. Trailing and repeated slashes are normalized. Options may be
-separated by whitespace or commas. Intermediate symlinks such as
-`/data/data` are followed, but the final target may not itself be a symlink.
+See [docs/configuration.md](docs/configuration.md) for the complete command and
+option reference. `exec` runs commands through `/system/bin/sh`.
 
-Supported options:
-
-- `ro`
-- `nosuid`, `nodev`, `noexec`
-- `recursive` (bind only)
-- `access=app`
-- `uid=N`, `gid=N`, `mode=OCTAL`
-- `context=auto|app|u:object_r:...`
-
-`access=app` and `context=auto|app` use the exact `app_data_dir` reported by
-Zygisk for the requesting launch, read that directory's UID/GID and
-`security.selinux` context, then **recursively modify the mounted tree**. If the
-directory is unavailable, NSMount falls back to the request UID/GID and skips
-context copying. This is explicit opt-in and high risk. Bind mounts do not copy
-ownership unless requested.
-
-Each mapped app launch receives the mount rules in its own final mount
-namespace. `access=app` and `context=auto|app` therefore resolve against that
-request's own data directory and UID/GID, so different apps mapped to the same
-space get isolated results even though the configured rules are shared.
 
 The daemon re-reads `apps.conf` and `mounts.conf` for every request.
 Configuration changes take effect the next time a mapped app is started;

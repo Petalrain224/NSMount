@@ -102,7 +102,9 @@ bool IsValidTmpfsSize(const std::string& value) {
 
 bool IsValidSelinuxContext(const std::string& value) {
     if (value.empty() || value.size() > 512) return false;
-    if (value.rfind("u:object_r:", 0) != 0) return false;
+    // Accept both regular object contexts (u:object_r:...) and process/other
+    // contexts that are valid arguments to chcon / context=.
+    if (value.find(':') == std::string::npos) return false;
     for (char ch : value) {
         if (ch <= 32 || ch >= 127 || ch == '\'' || ch == '"') return false;
     }
@@ -176,9 +178,9 @@ bool ApplyOption(const std::string& option, MountSpec& spec, std::string& error)
     return false;
 }
 
-bool ParseOptions(const std::vector<std::string>& raw, size_t first, MountSpec& spec,
-                  std::string& error) {
-    for (size_t i = first; i < raw.size(); ++i) {
+bool ParseOptions(const std::vector<std::string>& raw, size_t first, size_t end,
+                  MountSpec& spec, std::string& error) {
+    for (size_t i = first; i < end && i < raw.size(); ++i) {
         size_t begin = 0;
         while (begin <= raw[i].size()) {
             const size_t comma = raw[i].find(',', begin);
@@ -314,7 +316,6 @@ bool ParseMountsConf(const std::string& text, std::vector<MountSpec>& out,
         error = "mounts.conf is too large";
         return false;
     }
-    std::set<std::string> targets;
     std::istringstream stream(text);
     std::string raw_line;
     size_t line_number = 0;
@@ -325,58 +326,343 @@ bool ParseMountsConf(const std::string& text, std::vector<MountSpec>& out,
         if (line.empty()) continue;
         const auto fields = SplitWhitespace(line);
         if (fields.empty()) continue;
+        const std::string line_error = "mounts.conf line " + std::to_string(line_number) + ": ";
 
         MountSpec spec;
-        size_t option_start = 0;
-        if (fields[0] == "bind") {
+        const std::string& command = fields[0];
+
+        if (command == "bind") {
             if (fields.size() < 3) {
-                error = "mounts.conf line " + std::to_string(line_number) +
-                        ": bind requires <source> <target>";
+                error = line_error + "bind requires <source> <target>";
                 return false;
             }
             spec.type = MountType::kBind;
             spec.source = NormalizeAbsolutePath(fields[1]);
             spec.target = NormalizeAbsolutePath(fields[2]);
-            option_start = 3;
             if (!IsSafeAbsolutePath(spec.source)) {
-                error = "mounts.conf line " + std::to_string(line_number) +
-                        ": bind source must be a safe absolute path";
+                error = line_error + "bind source must be a safe absolute path";
                 return false;
             }
-        } else if (fields[0] == "tmpfs") {
-            if (fields.size() < 3) {
-                error = "mounts.conf line " + std::to_string(line_number) +
-                        ": tmpfs requires <target> <size>";
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "bind target must be a safe absolute path";
+                return false;
+            }
+            if (!ParseOptions(fields, 3, fields.size(), spec, error)) {
+                error = line_error + error;
+                return false;
+            }
+        } else if (command == "tmpfs") {
+            if (fields.size() < 2) {
+                error = line_error + "tmpfs requires <target>";
                 return false;
             }
             spec.type = MountType::kTmpfs;
             spec.target = NormalizeAbsolutePath(fields[1]);
-            spec.tmpfs_size = fields[2].rfind("size=", 0) == 0
-                                  ? fields[2].substr(5)
-                                  : fields[2];
-            option_start = 3;
-            if (!IsValidTmpfsSize(spec.tmpfs_size)) {
-                error = "mounts.conf line " + std::to_string(line_number) +
-                        ": invalid tmpfs size";
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "tmpfs target must be a safe absolute path";
+                return false;
+            }
+            spec.tmpfs_size = "16m";
+            for (size_t i = 2; i < fields.size(); ++i) {
+                const std::string& token = fields[i];
+                if (token.rfind("size=", 0) == 0) {
+                    const std::string size = token.substr(5);
+                    if (!IsValidTmpfsSize(size)) {
+                        error = line_error + "invalid tmpfs size";
+                        return false;
+                    }
+                    spec.tmpfs_size = size;
+                    continue;
+                }
+                if (token.find('=') == std::string::npos &&
+                    token.find(',') == std::string::npos &&
+                    IsValidTmpfsSize(token)) {
+                    // Backwards-compatible positional size: tmpfs <dst> 64m
+                    spec.tmpfs_size = token;
+                    continue;
+                }
+                if (!ParseOptions(fields, i, i + 1, spec, error)) {
+                    error = line_error + error;
+                    return false;
+                }
+            }
+        } else if (command == "mount") {
+            if (fields.size() < 4) {
+                error = line_error + "mount requires <source|none> <target> -t <fstype>";
+                return false;
+            }
+            spec.type = MountType::kMount;
+            spec.source = NormalizeAbsolutePath(fields[1]);
+            if (fields[1] != "none" && !IsSafeAbsolutePath(spec.source)) {
+                error = line_error + "mount source must be 'none' or a safe absolute path";
+                return false;
+            }
+            if (fields[1] == "none") spec.source = "none";
+            spec.target = NormalizeAbsolutePath(fields[2]);
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "mount target must be a safe absolute path";
+                return false;
+            }
+            bool has_type = false;
+            for (size_t i = 3; i < fields.size(); ++i) {
+                if (fields[i] == "-t") {
+                    if (i + 1 >= fields.size() || fields[++i].empty() ||
+                        fields[i].size() > 64) {
+                        error = line_error + "mount requires a valid -t filesystem type";
+                        return false;
+                    }
+                    spec.fstype = fields[i];
+                    has_type = true;
+                } else if (fields[i] == "-o") {
+                    if (i + 1 >= fields.size()) {
+                        error = line_error + "mount -o requires an option string";
+                        return false;
+                    }
+                    if (!spec.mount_options.empty()) spec.mount_options += ",";
+                    spec.mount_options += fields[++i];
+                } else if (!ParseOptions(fields, i, i + 1, spec, error)) {
+                    error = line_error + error;
+                    return false;
+                }
+            }
+            if (!has_type || spec.fstype.empty()) {
+                error = line_error + "mount requires -t <fstype>";
+                return false;
+            }
+        } else if (command == "umount") {
+            if (fields.size() < 2) {
+                error = line_error + "umount requires <target>";
+                return false;
+            }
+            spec.type = MountType::kUmount;
+            spec.target = NormalizeAbsolutePath(fields[1]);
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "umount target must be a safe absolute path";
+                return false;
+            }
+            for (size_t i = 2; i < fields.size(); ++i) {
+                if (fields[i] == "lazy") spec.lazy = true;
+                else if (fields[i] == "recursive") spec.recursive = true;
+                else if (fields[i] == "optional") spec.optional = true;
+                else {
+                    error = line_error + "unknown umount option: " + fields[i];
+                    return false;
+                }
+            }
+        } else if (command == "remount") {
+            if (fields.size() < 2) {
+                error = line_error + "remount requires <target>";
+                return false;
+            }
+            spec.type = MountType::kRemount;
+            spec.target = NormalizeAbsolutePath(fields[1]);
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "remount target must be a safe absolute path";
+                return false;
+            }
+            for (size_t i = 2; i < fields.size(); ++i) {
+                if (fields[i] == "ro") spec.read_only = true;
+                else if (fields[i] == "rw") spec.read_write = true;
+                else if (fields[i] == "-o") {
+                    if (i + 1 >= fields.size()) {
+                        error = line_error + "remount -o requires an option string";
+                        return false;
+                    }
+                    if (!spec.mount_options.empty()) spec.mount_options += ",";
+                    spec.mount_options += fields[++i];
+                } else {
+                    error = line_error + "unknown remount option: " + fields[i];
+                    return false;
+                }
+            }
+        } else if (command == "move") {
+            if (fields.size() != 3) {
+                error = line_error + "move requires <source> <target>";
+                return false;
+            }
+            spec.type = MountType::kMove;
+            spec.source = NormalizeAbsolutePath(fields[1]);
+            spec.target = NormalizeAbsolutePath(fields[2]);
+            if (!IsSafeAbsolutePath(spec.source) || !IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "move source and target must be safe absolute paths";
+                return false;
+            }
+        } else if (command == "propagate") {
+            if (fields.size() != 3) {
+                error = line_error + "propagate requires <target> <mode>";
+                return false;
+            }
+            spec.type = MountType::kPropagate;
+            spec.target = NormalizeAbsolutePath(fields[1]);
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "propagate target must be a safe absolute path";
+                return false;
+            }
+            if (fields[2] == "private") spec.propagate = PropagateMode::kPrivate;
+            else if (fields[2] == "shared") spec.propagate = PropagateMode::kShared;
+            else if (fields[2] == "slave") spec.propagate = PropagateMode::kSlave;
+            else if (fields[2] == "unbindable") spec.propagate = PropagateMode::kUnbindable;
+            else {
+                error = line_error + "invalid propagate mode: " + fields[2];
+                return false;
+            }
+        } else if (command == "mkdir") {
+            if (fields.size() < 2) {
+                error = line_error + "mkdir requires <path>";
+                return false;
+            }
+            spec.type = MountType::kMkdir;
+            spec.target = NormalizeAbsolutePath(fields[1]);
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "mkdir target must be a safe absolute path";
+                return false;
+            }
+            for (size_t i = 2; i < fields.size(); ++i) {
+                if (fields[i] == "parents") {
+                    spec.parents = true;
+                } else if (fields[i].rfind("uid=", 0) == 0) {
+                    if (!ParseDecimal32(fields[i].substr(4), spec.uid)) {
+                        error = line_error + "invalid uid option";
+                        return false;
+                    }
+                    spec.has_uid = true;
+                } else if (fields[i].rfind("gid=", 0) == 0) {
+                    if (!ParseDecimal32(fields[i].substr(4), spec.gid)) {
+                        error = line_error + "invalid gid option";
+                        return false;
+                    }
+                    spec.has_gid = true;
+                } else if (fields[i].rfind("mode=", 0) == 0) {
+                    if (!ParseOctalMode(fields[i].substr(5), spec.mode)) {
+                        error = line_error + "invalid mode option (expected octal 0..07777)";
+                        return false;
+                    }
+                    spec.has_mode = true;
+                } else if (fields[i].rfind("context=", 0) == 0) {
+                    const std::string context = fields[i].substr(8);
+                    if (context != "auto" && context != "app" &&
+                        !IsValidSelinuxContext(context)) {
+                        error = line_error + "invalid SELinux context option";
+                        return false;
+                    }
+                    spec.selinux_context = context;
+                } else {
+                    error = line_error + "unknown mkdir option: " + fields[i];
+                    return false;
+                }
+            }
+        } else if (command == "chown") {
+            if (fields.size() < 3) {
+                error = line_error + "chown requires <uid>[:<gid>] <path>";
+                return false;
+            }
+            spec.type = MountType::kChown;
+            const size_t colon = fields[1].find(':');
+            const std::string uid_text = fields[1].substr(0, colon);
+            const std::string gid_text =
+                colon == std::string::npos ? std::string() : fields[1].substr(colon + 1);
+            if (!ParseDecimal32(uid_text, spec.uid)) {
+                error = line_error + "invalid chown uid";
+                return false;
+            }
+            spec.has_uid = true;
+            if (colon != std::string::npos) {
+                if (!ParseDecimal32(gid_text, spec.gid)) {
+                    error = line_error + "invalid chown gid";
+                    return false;
+                }
+                spec.has_gid = true;
+            }
+            spec.target = NormalizeAbsolutePath(fields[2]);
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "chown path must be a safe absolute path";
+                return false;
+            }
+            for (size_t i = 3; i < fields.size(); ++i) {
+                if (fields[i] == "recursive") spec.recursive = true;
+                else {
+                    error = line_error + "unknown chown option: " + fields[i];
+                    return false;
+                }
+            }
+        } else if (command == "chmod") {
+            if (fields.size() < 3) {
+                error = line_error + "chmod requires <mode> <path>";
+                return false;
+            }
+            spec.type = MountType::kChmod;
+            if (!ParseOctalMode(fields[1], spec.mode)) {
+                error = line_error + "invalid chmod mode (expected octal 0..07777)";
+                return false;
+            }
+            spec.has_mode = true;
+            spec.target = NormalizeAbsolutePath(fields[2]);
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "chmod path must be a safe absolute path";
+                return false;
+            }
+            for (size_t i = 3; i < fields.size(); ++i) {
+                if (fields[i] == "recursive") spec.recursive = true;
+                else {
+                    error = line_error + "unknown chmod option: " + fields[i];
+                    return false;
+                }
+            }
+        } else if (command == "chcon") {
+            if (fields.size() < 3) {
+                error = line_error + "chcon requires <context> <path>";
+                return false;
+            }
+            spec.type = MountType::kChcon;
+            if (!IsValidSelinuxContext(fields[1])) {
+                error = line_error + "invalid SELinux context";
+                return false;
+            }
+            spec.selinux_context = fields[1];
+            spec.target = NormalizeAbsolutePath(fields[2]);
+            if (!IsSafeAbsolutePath(spec.target)) {
+                error = line_error + "chcon path must be a safe absolute path";
+                return false;
+            }
+            for (size_t i = 3; i < fields.size(); ++i) {
+                if (fields[i] == "recursive") spec.recursive = true;
+                else {
+                    error = line_error + "unknown chcon option: " + fields[i];
+                    return false;
+                }
+            }
+        } else if (command == "exec") {
+            spec.type = MountType::kExec;
+            size_t pos = line.find("exec") + 4;
+            while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) {
+                ++pos;
+            }
+            if (pos + 3 <= line.size() && line.compare(pos, 3, "as=") == 0) {
+                size_t end = pos;
+                while (end < line.size() &&
+                       !std::isspace(static_cast<unsigned char>(line[end]))) {
+                    ++end;
+                }
+                const std::string value = line.substr(pos + 3, end - pos - 3);
+                if (value == "root" || value == "0") {
+                    spec.exec_uid = 0;
+                } else if (!ParseDecimal32(value, spec.exec_uid) || spec.exec_uid < 0) {
+                    error = line_error + "invalid exec as= user";
+                    return false;
+                }
+                pos = end;
+                while (pos < line.size() &&
+                       std::isspace(static_cast<unsigned char>(line[pos]))) {
+                    ++pos;
+                }
+            }
+            spec.command = Trim(line.substr(pos));
+            if (spec.command.empty()) {
+                error = line_error + "exec requires a command";
                 return false;
             }
         } else {
-            error = "mounts.conf line " + std::to_string(line_number) +
-                    ": unknown mount type '" + fields[0] + "'";
-            return false;
-        }
-        if (!IsSafeAbsolutePath(spec.target)) {
-            error = "mounts.conf line " + std::to_string(line_number) +
-                    ": target must be a safe absolute path";
-            return false;
-        }
-        if (!targets.insert(spec.target).second) {
-            error = "mounts.conf line " + std::to_string(line_number) +
-                    ": duplicate target path";
-            return false;
-        }
-        if (!ParseOptions(fields, option_start, spec, error)) {
-            error = "mounts.conf line " + std::to_string(line_number) + ": " + error;
+            error = line_error + "unknown command '" + command + "'";
             return false;
         }
         out.push_back(std::move(spec));

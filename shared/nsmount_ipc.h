@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nsmount {
 
@@ -85,8 +86,20 @@ bool ReceiveRequestWithFd(int socket_fd, Request& out, int& received_fd,
 bool SendResponseWithFd(int socket_fd, const std::string& payload, int passing_fd,
                         std::string& error);
 
-// Receives a response, including an optional SCM_RIGHTS FD. The FD is set to
-// -1 when absent. The caller owns it and must close it.
+// Variant that can attach up to kMaxResponseFds descriptors in one message.
+// Used when the companion returns both the space namespace FD and the shared
+// post-specialize control page to the app.
+constexpr size_t kMaxResponseFds = 4;
+bool SendResponseWithFds(int socket_fd, const std::string& payload,
+                         const std::vector<int>& passing_fds, std::string& error);
+
+// Receives a response, including optional SCM_RIGHTS FDs. The caller owns all
+// returned descriptors and must close them.
+bool ReceiveResponseWithFds(int socket_fd, IpcStatus& status, std::string& space_id,
+                            std::vector<int>& received_fds, std::string& error);
+
+// Single-FD compatibility wrapper. A response carrying more than one FD is
+// rejected as a protocol error.
 bool ReceiveResponseWithFd(int socket_fd, IpcStatus& status, std::string& space_id,
                            int& received_fd, std::string& error);
 

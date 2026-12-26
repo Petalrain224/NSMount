@@ -53,11 +53,13 @@ public:
     bool AcquireSpace(const std::string& space_id, const AppAccessHint& access_hint,
                       int32_t app_pid, int& out_namespace_fd, std::string& error);
 
-    // Asks the space holder to apply its mounts.conf inside S. This is called
-    // from postAppSpecialize; shared propagation carries the mounts into the
-    // app's final slave namespace.
-    bool ApplyToSpace(const std::string& space_id, const AppAccessHint& access_hint,
-                      std::string& error);
+    // Prepares shared tmpfs sources in the holder's space S, then applies the
+    // space's mounts.conf inside the supplied final app mount namespace. A
+    // forked applier enters that namespace and applies the configuration there
+    // so mounts below Android's per-app mounts remain visible to the app.
+    bool ApplyToNamespace(const std::string& space_id,
+                          const AppAccessHint& access_hint,
+                          int app_mount_ns_fd, std::string& error);
 
     // Reaps holders that exited on their own after their last tracked app left.
     void ReapDeadHolders();
@@ -81,8 +83,7 @@ private:
     bool StartHolder(const std::string& space_id, int32_t app_pid,
                      Holder& out_holder, std::string& error);
     bool AddTrackedPid(int control_fd, int32_t app_pid, std::string& error);
-    bool ApplyOnHolder(int control_fd, const AppAccessHint& access_hint,
-                       std::string& error);
+    bool PrepareOnHolder(int control_fd, std::string& error);
     void DropHolder(std::map<std::string, Holder>::iterator it);
     void RetireHolder(const std::string& space_id);
 

@@ -603,6 +603,17 @@ void CompanionHandler(int client) {
         munmap(block, sizeof(SharedControl));
     };
 
+    const std::string namespace_path =
+        "/proc/" + std::to_string(request.pid) + "/ns/mnt";
+    const int final_namespace = open(namespace_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (final_namespace < 0) {
+        const std::string detail = "cannot open final app mount namespace: " +
+                                   std::string(strerror(errno));
+        Log(ANDROID_LOG_ERROR, detail);
+        finish(false, detail);
+        return;
+    }
+
     nsmount::Request apply_request = request;
     apply_request.type = nsmount::RequestType::kApplyNamespace;
     const int apply_daemon = ConnectAbstractSocket(nsmount::kDefaultSocketName);
@@ -611,15 +622,18 @@ void CompanionHandler(int client) {
                                    std::string(strerror(errno));
         Log(ANDROID_LOG_ERROR, detail);
         finish(false, detail);
+        close(final_namespace);
         return;
     }
-    if (!nsmount::SendRequest(apply_daemon, apply_request, error)) {
+    if (!nsmount::SendRequestWithFd(apply_daemon, apply_request, final_namespace, error)) {
         const std::string detail = "cannot send mount-apply request: " + error;
         Log(ANDROID_LOG_ERROR, detail);
         finish(false, detail);
         close(apply_daemon);
+        close(final_namespace);
         return;
     }
+    close(final_namespace);
 
     nsmount::IpcStatus apply_status = nsmount::IpcStatus::kError;
     std::string applied_space;
@@ -638,7 +652,7 @@ void CompanionHandler(int client) {
 
     if (apply_status == nsmount::IpcStatus::kOk) {
         Log(ANDROID_LOG_INFO, "daemon applied space " + applied_space + " to " +
-                                  request.package_name + " namespace");
+                                  request.package_name + " final namespace");
         finish(true, "");
     } else {
         const std::string detail =

@@ -35,7 +35,7 @@ namespace nsmount {
 namespace {
 
 constexpr uint32_t kHolderCmdAddPid = 1;
-constexpr uint32_t kHolderCmdApply = 2;
+constexpr uint32_t kHolderCmdPrepareTmpfs = 2;
 constexpr uint32_t kHolderCmdShutdown = 3;
 constexpr uint32_t kHolderMaxFrameBytes = 1024 * 1024;
 
@@ -371,6 +371,49 @@ std::string EncodeReply(bool ok, const std::string& detail) {
     return payload;
 }
 
+bool WritePipeStatus(int fd, bool ok, const std::string& detail) {
+    const std::string payload = EncodeReply(ok, detail);
+    std::string frame;
+    AppendU32(frame, static_cast<uint32_t>(payload.size()));
+    frame.append(payload);
+    std::string error;
+    return WriteExact(fd, frame.data(), frame.size(), error);
+}
+
+bool ReadPipeStatus(int fd, int timeout_ms, bool& ok, std::string& detail,
+                    std::string& error) {
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP;
+    int ready = 0;
+    do {
+        ready = poll(&pfd, 1, timeout_ms);
+    } while (ready < 0 && errno == EINTR);
+    if (ready <= 0) {
+        error = ready == 0 ? "timed out waiting for namespace applier"
+                           : std::string("poll namespace applier failed: ") + strerror(errno);
+        return false;
+    }
+    char length_bytes[4] {};
+    if (!ReadExact(fd, length_bytes, sizeof(length_bytes), error)) return false;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(length_bytes);
+    const uint32_t length = static_cast<uint32_t>(bytes[0]) |
+                            (static_cast<uint32_t>(bytes[1]) << 8) |
+                            (static_cast<uint32_t>(bytes[2]) << 16) |
+                            (static_cast<uint32_t>(bytes[3]) << 24);
+    if (length > kHolderMaxFrameBytes) {
+        error = "namespace applier reply is too large";
+        return false;
+    }
+    std::string payload(length, '\0');
+    if (length > 0 && !ReadExact(fd, payload.data(), payload.size(), error)) return false;
+    if (!DecodeReply(payload, ok, detail)) {
+        error = "invalid namespace applier reply";
+        return false;
+    }
+    return true;
+}
+
 bool SendCommand(int control_fd, const std::string& payload, std::string& error) {
     return SendFrameWithFd(control_fd, payload, -1, error);
 }
@@ -507,8 +550,7 @@ void RunHolderLoop(int control_fd, const std::string& data_root,
                    const std::string& space_id) {
     std::map<pid_t, uint64_t> tracked;
     bool exit_detected = false;
-    MountState mount_state;
-    bool has_applied = false;
+    MountState shared_state;
 
     while (true) {
         struct pollfd pfd {};
@@ -561,16 +603,10 @@ void RunHolderLoop(int control_fd, const std::string& data_root,
                     ReadProcStartTime(static_cast<pid_t>(pid), start_time);
                     tracked[static_cast<pid_t>(pid)] = start_time;
                 }
-            } else if (command == kHolderCmdApply) {
-                int32_t uid = -1;
-                int32_t gid = -1;
-                std::string package;
-                std::string data_dir;
-                if (!ReadI32(payload, offset, uid) || !ReadI32(payload, offset, gid) ||
-                    !ReadString(payload, offset, package) ||
-                    !ReadString(payload, offset, data_dir) || offset != payload.size()) {
+            } else if (command == kHolderCmdPrepareTmpfs) {
+                if (offset != payload.size()) {
                     ok = false;
-                    detail = "invalid apply command";
+                    detail = "invalid prepare-tmpfs command";
                 } else {
                     std::string config_text;
                     const std::string config_path =
@@ -581,21 +617,9 @@ void RunHolderLoop(int control_fd, const std::string& data_root,
                     } else if (!ParseMountsConf(config_text, specs, detail)) {
                         detail = space_id + "/mounts.conf: " + detail;
                         ok = false;
-                    } else {
-                        AppAccessHint hint;
-                        hint.uid = uid;
-                        hint.gid = gid;
-                        hint.package_name = package;
-                        hint.app_data_dir = data_dir;
-                        const bool skip_tmpfs = has_applied;
-                        std::string apply_error;
-                        if (!ApplyMounts(data_root, space_id, specs, hint, mount_state,
-                                         skip_tmpfs, apply_error)) {
-                            ok = false;
-                            detail = apply_error;
-                        } else {
-                            has_applied = true;
-                        }
+                    } else if (!PrepareSharedTmpfsMounts(space_id, specs, shared_state,
+                                                         detail)) {
+                        ok = false;
                     }
                 }
             } else if (command == kHolderCmdShutdown) {
@@ -799,14 +823,9 @@ bool NamespaceManager::AddTrackedPid(int control_fd, int32_t app_pid,
     return true;
 }
 
-bool NamespaceManager::ApplyOnHolder(int control_fd, const AppAccessHint& access_hint,
-                                     std::string& error) {
+bool NamespaceManager::PrepareOnHolder(int control_fd, std::string& error) {
     std::string payload;
-    AppendU32(payload, kHolderCmdApply);
-    AppendI32(payload, access_hint.uid);
-    AppendI32(payload, access_hint.gid);
-    AppendString(payload, access_hint.package_name);
-    AppendString(payload, access_hint.app_data_dir);
+    AppendU32(payload, kHolderCmdPrepareTmpfs);
     if (!SendCommand(control_fd, payload, error)) return false;
     bool ok = false;
     std::string detail;
@@ -814,7 +833,7 @@ bool NamespaceManager::ApplyOnHolder(int control_fd, const AppAccessHint& access
         return false;
     }
     if (!ok) {
-        error = detail.empty() ? "space holder mount apply failed" : detail;
+        error = detail.empty() ? "space holder tmpfs preparation failed" : detail;
         return false;
     }
     return true;
@@ -856,11 +875,15 @@ bool NamespaceManager::AcquireSpace(const std::string& space_id,
     return false;
 }
 
-bool NamespaceManager::ApplyToSpace(const std::string& space_id,
-                                    const AppAccessHint& access_hint,
-                                    std::string& error) {
+bool NamespaceManager::ApplyToNamespace(const std::string& space_id,
+                                        const AppAccessHint& access_hint,
+                                        int app_mount_ns_fd, std::string& error) {
     if (!IsValidSpaceId(space_id)) {
         error = "invalid space id";
+        return false;
+    }
+    if (app_mount_ns_fd < 0) {
+        error = "missing final app mount namespace FD";
         return false;
     }
     ReapDeadHolders();
@@ -869,7 +892,91 @@ bool NamespaceManager::ApplyToSpace(const std::string& space_id,
         error = "space holder is not running for space '" + space_id + "'";
         return false;
     }
-    return ApplyOnHolder(it->second.control_fd, access_hint, error);
+    if (!PrepareOnHolder(it->second.control_fd, error)) return false;
+
+    const std::string config_path =
+        config_.data_root + "/spaces/" + space_id + "/mounts.conf";
+    std::string config_text;
+    if (!ReadConfigFile(config_path, config_text, error, true)) return false;
+    std::vector<MountSpec> specs;
+    if (!ParseMountsConf(config_text, specs, error)) {
+        error = space_id + "/mounts.conf: " + error;
+        return false;
+    }
+
+    int status_pipe[2] = {-1, -1};
+    if (pipe2(status_pipe, O_CLOEXEC) != 0) {
+        error = ErrnoMessage("create namespace applier pipe");
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        error = ErrnoMessage("fork namespace applier");
+        close(status_pipe[0]);
+        close(status_pipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(status_pipe[0]);
+        int status_fd = status_pipe[1];
+        int namespace_fd = app_mount_ns_fd;
+        EnsureFdAtLeast3(status_fd);
+        EnsureFdAtLeast3(namespace_fd);
+        CloseExtraFds(status_fd, namespace_fd);
+
+        prctl(PR_SET_NAME, "nsmount-applier", 0, 0, 0);
+        prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
+        if (getppid() == 1) _exit(1);
+
+        std::string applier_error;
+        bool ok = true;
+        if (setns(namespace_fd, CLONE_NEWNS) != 0) {
+            applier_error = ErrnoMessage("setns final app mount namespace");
+            ok = false;
+        } else {
+            struct stat fd_st {};
+            struct stat current_st {};
+            if (fstat(namespace_fd, &fd_st) != 0 ||
+                stat("/proc/self/ns/mnt", &current_st) != 0 ||
+                fd_st.st_ino != current_st.st_ino) {
+                applier_error = "joined mount namespace does not match supplied FD";
+                ok = false;
+            } else {
+                std::fprintf(stderr,
+                             "nsmount-applier: applying space %s in final namespace "
+                             "inode=%llu for %s\n",
+                             space_id.c_str(),
+                             static_cast<unsigned long long>(fd_st.st_ino),
+                             access_hint.package_name.c_str());
+                MountState state;
+                ok = ApplyMounts(config_.data_root, space_id, specs, access_hint,
+                                 state, applier_error);
+            }
+        }
+        close(namespace_fd);
+        WritePipeStatus(status_fd, ok, applier_error);
+        close(status_fd);
+        _exit(ok ? 0 : 1);
+    }
+
+    close(status_pipe[1]);
+    bool ok = false;
+    std::string detail;
+    const bool applied = ReadPipeStatus(status_pipe[0], config_.holder_apply_timeout_ms,
+                                        ok, detail, error);
+    close(status_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!applied) {
+        error = "space '" + space_id + "': " + error;
+        return false;
+    }
+    if (!ok) {
+        error = "space '" + space_id + "': " +
+                (detail.empty() ? "namespace applier failed" : detail);
+        return false;
+    }
+    return true;
 }
 
 void NamespaceManager::DropHolder(std::map<std::string, Holder>::iterator it) {

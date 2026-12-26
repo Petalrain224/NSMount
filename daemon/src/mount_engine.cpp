@@ -299,6 +299,15 @@ bool RemountReadOnly(const MountSpec& spec, std::string& error) {
     return true;
 }
 
+bool RemountBindReadOnly(const std::string& target, std::string& error) {
+    if (mount(nullptr, target.c_str(), nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY,
+              nullptr) != 0) {
+        error = ErrnoMessage("remount bound target read-only");
+        return false;
+    }
+    return true;
+}
+
 std::string BuildTmpfsData(const MountSpec& spec, const AccessProfile& profile) {
     std::ostringstream data;
     data << "size=" << spec.tmpfs_size;
@@ -466,6 +475,105 @@ bool ParseMountOptions(const std::string& raw, unsigned long& flags, std::string
         if (comma == std::string::npos) break;
         begin = comma + 1;
     }
+    return true;
+}
+
+bool NeedsAccessTree(const MountSpec& spec);
+
+bool IsSharedTmpfsSpec(const MountSpec& spec) {
+    return spec.type == MountType::kTmpfs ||
+           (spec.type == MountType::kMount && spec.fstype == "tmpfs");
+}
+
+std::string SharedTmpfsPath(const std::string& space_id, const std::string& target) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char ch : target) {
+        hash ^= static_cast<uint64_t>(ch);
+        hash *= 1099511628211ULL;
+    }
+    char hex[32] {};
+    std::snprintf(hex, sizeof(hex), "%016llx",
+                  static_cast<unsigned long long>(hash));
+    return "/mnt/nsmount/spaces/" + space_id + "/tmpfs/" + hex;
+}
+
+bool IsMountPointPath(const std::string& path, bool& out, std::string& error) {
+    out = false;
+    std::vector<std::string> mount_points;
+    if (!ReadMountPointsUnder(path, mount_points, error)) return false;
+    for (const auto& mount_point : mount_points) {
+        if (mount_point == path) {
+            out = true;
+            break;
+        }
+    }
+    return true;
+}
+
+bool PrepareSharedTmpfsInternal(const std::string& space_id,
+                                const std::vector<MountSpec>& specs,
+                                MountState& shared_state, std::string& error) {
+    for (const auto& spec : specs) {
+        if (!IsSharedTmpfsSpec(spec)) continue;
+        const std::string internal = SharedTmpfsPath(space_id, spec.target);
+        if (shared_state.owned_mounts.count(internal) != 0) continue;
+        if (!EnsureMountTarget(internal, true, error)) return false;
+        unsigned long flags = 0;
+        if (spec.no_suid) flags |= MS_NOSUID;
+        if (spec.no_dev) flags |= MS_NODEV;
+        if (spec.no_exec) flags |= MS_NOEXEC;
+        std::string data;
+        if (spec.type == MountType::kTmpfs) {
+            data = "size=" + spec.tmpfs_size;
+        } else {
+            ParseMountOptions(spec.mount_options, flags, data);
+            // Read-only is applied to the final bind target, not to the shared
+            // source, so per-app access changes can still be performed.
+            flags &= ~static_cast<unsigned long>(MS_RDONLY);
+        }
+        if (mount("tmpfs", internal.c_str(), "tmpfs", flags,
+                  data.empty() ? nullptr : data.c_str()) != 0) {
+            error = ErrnoMessage("mount shared tmpfs " + internal);
+            return false;
+        }
+        shared_state.owned_mounts.insert(internal);
+    }
+    return true;
+}
+
+bool BindSharedTmpfsTarget(const MountSpec& spec, const std::string& space_id,
+                           const AccessProfile& profile, MountState& state,
+                           std::vector<std::string>& newly_mounted,
+                           std::string& error) {
+    const std::string internal = SharedTmpfsPath(space_id, spec.target);
+    bool is_mount_point = false;
+    if (!IsMountPointPath(internal, is_mount_point, error)) return false;
+    if (!is_mount_point) {
+        error = "shared tmpfs source is not visible in the final namespace: " + internal;
+        return false;
+    }
+    if (!EnsureMountTarget(spec.target, true, error) ||
+        !DetachOwnedTarget(spec.target, state, error)) {
+        return false;
+    }
+    if (mount(internal.c_str(), spec.target.c_str(), nullptr, MS_BIND, nullptr) != 0) {
+        error = ErrnoMessage("bind shared tmpfs " + internal + " -> " + spec.target);
+        return false;
+    }
+    state.owned_mounts.insert(spec.target);
+    newly_mounted.push_back(spec.target);
+    if (NeedsAccessTree(spec) &&
+        !ApplyAccessTree(spec.target, profile, spec, error)) {
+        return false;
+    }
+    bool want_read_only = spec.read_only;
+    if (spec.type == MountType::kMount) {
+        unsigned long flags = 0;
+        std::string data;
+        ParseMountOptions(spec.mount_options, flags, data);
+        if ((flags & MS_RDONLY) != 0) want_read_only = true;
+    }
+    if (want_read_only && !RemountBindReadOnly(spec.target, error)) return false;
     return true;
 }
 
@@ -818,6 +926,16 @@ bool InitializeSharedNamespace(std::string& error) {
     return true;
 }
 
+bool PrepareSharedTmpfsMounts(const std::string& space_id,
+                              const std::vector<MountSpec>& specs,
+                              MountState& shared_state, std::string& error) {
+    if (!IsValidSpaceId(space_id)) {
+        error = "invalid space id";
+        return false;
+    }
+    return PrepareSharedTmpfsInternal(space_id, specs, shared_state, error);
+}
+
 bool ResolveSpaceAccessProfile(const std::string& data_root,
                                const std::string& space_id,
                                const AppAccessHint& access_hint,
@@ -939,7 +1057,7 @@ bool ResolveSpaceAccessProfile(const std::string& data_root,
 bool ApplyMounts(const std::string& data_root, const std::string& space_id,
                  const std::vector<MountSpec>& specs,
                  const AppAccessHint& access_hint, MountState& state,
-                 bool skip_tmpfs, std::string& error) {
+                 std::string& error) {
     AccessProfile profile;
     bool need_profile = false;
     for (const auto& spec : specs) {
@@ -963,7 +1081,6 @@ bool ApplyMounts(const std::string& data_root, const std::string& space_id,
     };
 
     for (const auto& spec : specs) {
-        if (skip_tmpfs && spec.type == MountType::kTmpfs) continue;
         bool ok = true;
         switch (spec.type) {
             case MountType::kBind: {
@@ -992,24 +1109,16 @@ bool ApplyMounts(const std::string& data_root, const std::string& space_id,
                 break;
             }
             case MountType::kTmpfs: {
-                if (!EnsureMountTarget(spec.target, true, error) ||
-                    !DetachOwnedTarget(spec.target, state, error)) {
-                    ok = false;
-                    break;
-                }
-                ok = MountTmpfs(spec, profile, error);
-                if (ok) {
-                    state.owned_mounts.insert(spec.target);
-                    newly_mounted.push_back(spec.target);
-                    if (NeedsAccessTree(spec) &&
-                        !ApplyAccessTree(spec.target, profile, spec, error)) {
-                        ok = false;
-                    }
-                    if (ok && spec.read_only && !RemountReadOnly(spec, error)) ok = false;
-                }
+                ok = BindSharedTmpfsTarget(spec, space_id, profile, state,
+                                           newly_mounted, error);
                 break;
             }
             case MountType::kMount: {
+                if (IsSharedTmpfsSpec(spec)) {
+                    ok = BindSharedTmpfsTarget(spec, space_id, profile, state,
+                                               newly_mounted, error);
+                    break;
+                }
                 if (!EnsureMountTarget(spec.target, true, error) ||
                     !DetachOwnedTarget(spec.target, state, error)) {
                     ok = false;

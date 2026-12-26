@@ -22,14 +22,17 @@ Unmapped apps receive `kNotFound`, no namespace FD, and no NSMount mounts.
   `setns()` into S, `unshare()`s its own namespace P, and makes P a slave of S.
   Android may unshare again to P2; P2 remains a slave descendant of S.
 - In `postAppSpecialize`, the app signals the companion and blocks. The companion
-  sends `kApplyNamespace` to the daemon, which asks the space holder to run the
-  space's `mounts.conf` commands in S. Shared propagation delivers the mounts to
-  the app's final namespace; the result is returned to the blocked app.
+  opens the app's final `/proc/<pid>/ns/mnt` and sends `kApplyNamespace` with
+  that FD to the daemon. The space holder first creates shared tmpfs sources in
+  S (propagated to the app through the slave chain); a short-lived applier then
+  enters the final app namespace and executes `mounts.conf` there. This keeps
+  mounts visible even below Android's per-app mounts. The result is returned to
+  the blocked app.
 - The holder records app PIDs when they start. When it observes a registered app
   exit and no registered app remains alive, it destroys its space namespace.
-  With multiple apps in one space, later launches replay the configuration while
-  skipping `tmpfs` commands, preserving tmpfs data and reasserting mounts that
-  Android specialization may have covered.
+  With multiple apps in one space, later launches replay non-tmpfs commands in
+  their final namespace while reusing the holder's shared tmpfs sources, so
+  tmpfs data is preserved and Android-provided mounts do not hide NSMount mounts.
 - The module installs no hooks and requests `DLCLOSE_MODULE_LIBRARY`, so Zygisk
   can unmap the module after specialization instead of leaving its library
   resident in the target.

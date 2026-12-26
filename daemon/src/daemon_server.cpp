@@ -283,7 +283,15 @@ bool DaemonServer::HandleClient(int client_fd) {
     }
 
     if (request.type == RequestType::kApplyNamespace) {
-        if (!manager_.ApplyToSpace(space_id, access_hint, error)) {
+        if (app_mount_ns.get() < 0) {
+            SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kBadRequest, ""), -1,
+                               error);
+            std::fprintf(stderr,
+                         "nsmount-daemon: apply request for %s is missing namespace FD\n",
+                         request.package_name.c_str());
+            return false;
+        }
+        if (!manager_.ApplyToNamespace(space_id, access_hint, app_mount_ns.get(), error)) {
             SendResponseWithFd(client_fd, EncodeResponse(IpcStatus::kError, ""), -1, error);
             std::fprintf(stderr, "nsmount-daemon: cannot apply space %s to %s: %s\n",
                          space_id.c_str(), request.package_name.c_str(), error.c_str());
@@ -295,7 +303,7 @@ bool DaemonServer::HandleClient(int client_fd) {
             return false;
         }
         std::fprintf(stderr,
-                     "nsmount-daemon: holder applied space %s for %s "
+                     "nsmount-daemon: applied space %s in final namespace of %s "
                      "(uid=%d pid=%d)\n",
                      space_id.c_str(), request.package_name.c_str(),
                      static_cast<int>(request.uid), static_cast<int>(request.pid));

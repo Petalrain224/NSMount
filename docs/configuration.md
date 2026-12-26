@@ -31,8 +31,8 @@ chcon <context> <path> [recursive]
 exec [as=root|0|<uid>] <command>
 ```
 
-`exec` runs `<command>` with `/system/bin/sh -c` inside the space namespace.
-Without `as=`, it runs as root.
+`exec` runs `<command>` with `/system/bin/sh -c` inside the app's final mount
+namespace. Without `as=`, it runs as root.
 
 ### Mount command options
 
@@ -52,17 +52,26 @@ Zygisk for the requesting launch, read that directory's UID/GID and
 directory is unavailable, NSMount falls back to the request UID/GID and skips
 context copying. This is explicit opt-in and high risk.
 
-### Multi-app spaces
+### Multi-app spaces and shared tmpfs
 
-A space has one resident holder in space namespace S. The first app launch
-applies all commands. When another app mapped to the same space starts, the
-configuration is replayed after its specialization so later Android mounts do
-not overwrite NSMount mounts; `tmpfs` commands are skipped during that replay so
-data in the existing tmpfs is preserved.
+A space has one resident holder in space namespace S. The holder creates the
+shared tmpfs sources under `/mnt/nsmount/spaces/<space-id>/tmpfs/` inside S;
+these mounts are propagated into every app namespace that is a slave of S.
+Each app then binds the shared tmpfs source to its configured target inside its
+own final mount namespace. The tmpfs source is created once and reused, so
+multiple apps in the same space share its data.
 
-Mountpoints created by NSMount are tracked per holder. Before a replay mounts
-the same target again, the previous NSMount mount is detached, avoiding stacked
-duplicate mounts. `umount` accepts `optional` to ignore an already-absent mount.
+Non-tmpfs commands are applied directly inside each app's final mount
+namespace after specialization. This is required because Android creates
+per-app mounts (for example under `/data/user/0/<pkg>`) in the app namespace
+after `preAppSpecialize`; mounts made only in S would be hidden behind those
+app-specific mounts.
+
+When another app mapped to the same space starts, the configuration is replayed
+in its final namespace so later Android mounts do not overwrite NSMount mounts.
+Mountpoints created by NSMount are tracked per apply and a repeated target is
+detached before remounting, avoiding stacked duplicate mounts. `umount` accepts
+`optional` to ignore an already-absent mount.
 
 ## Space holder lifecycle
 
@@ -72,8 +81,10 @@ duplicate mounts. `umount` accepts `optional` to ignore an already-absent mount.
 - The app receives S through `preAppSpecialize`, enters S with `setns()`, then
   unshares its own namespace P and makes P a slave of S. Android may unshare
   again to P2; it remains a descendant/slave of S.
-- After specialization the daemon asks the holder to execute the mount
-  commands in S. Shared propagation delivers them to P/P2.
+- After specialization the companion sends the app's final namespace FD to the
+  daemon. The holder prepares shared tmpfs sources in S, then a short-lived
+  applier enters the final app namespace and executes the configured commands
+  there.
 - The holder records the app PIDs registered for its space. Only after it
   observes a registered app process exit and no other registered app remains
   alive does it destroy itself.

@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-NSMount 是一个基于 root/Zygisk 的挂载命名空间管理器。一个 **space** 是一组具名挂载规则。映射应用启动时，NSMount 会等待 Android 完成应用 specialization，再将该 space 的挂载规则应用到该应用最终的私有挂载命名空间。应用进程本身从不读取仅 root 可访问的配置：root companion 和 daemon 会在每次请求时重新校验。未映射的应用会收到 `kNotFound`，不会获得 namespace FD，也不会产生任何 NSMount 挂载。
+NSMount 是一个基于 root/Zygisk 的挂载命名空间管理器。一个 **space** 是一组具名挂载规则。本分支保留常驻 space holder 设计：映射应用启动时，NSMount 会等待 Android 完成应用 specialization，再在 holder 的共享 space 命名空间中执行该 space 的挂载规则，并依赖挂载传播将它们传入应用最终的私有挂载命名空间。应用进程本身从不读取仅 root 可访问的配置：root companion 和 daemon 会在每次请求时重新校验。未映射的应用会收到 `kNotFound`，不会获得 namespace FD，也不会产生任何 NSMount 挂载。
 
 ## 工作原理
 
@@ -101,7 +101,7 @@ workflow 还会运行宿主机侧的解析器/IPC 测试。
 # 应用/companion 决策、映射解析和挂载应用结果
 adb logcat -d -s NSMount
 
-# daemon 侧鉴权、映射解析和 applier/挂载错误
+# daemon 侧鉴权、映射解析、holder 和挂载错误
 adb shell su -c 'tail -n 200 /data/adb/nsmount/daemon.log'
 
 # 确认目标进入了不同的挂载命名空间并能看到挂载
@@ -114,7 +114,7 @@ adb shell su -c 'readlink /proc/1/ns/mnt'
 
 ## 已知设备风险
 
-- 在 specialization 之后应用挂载，依赖 root companion 能打开 `/proc/<pid>/ns/mnt`，以及 daemon/applier 保有执行 `setns()` 和 `mount()` 所需的能力。失败会由 companion（`cannot open final app mount namespace`）和 applier 记录。
+- 本分支的挂载创建在 holder 的共享 space 命名空间 S 中，依赖挂载传播进入应用的最终命名空间。Android 会在 `preAppSpecialize` 之后创建应用专属的私有挂载，包括 `/data/user` 上的 tmpfs 和 `/data/user/<uid>/<pkg>` 的 bind 挂载。这些挂载是 private 的，因此在 S 中稍后创建的挂载可能落到它们下层而被隐藏。若目标位于应用私有目录内，请使用 `main` 上的最终命名空间挂载路径。
 - 设备上的 SELinux 策略必须允许 companion/daemon/`SCM_RIGHTS` 路径及命名空间操作。
 - `DLCLOSE_MODULE_LIBRARY` 会在 specialization 后移除本模块库，但某些实现上 Zygisk 框架自身的注入映射仍可能可见。在将匿名可执行映射归因于本模块前，请先检查 `/proc/<pid>/maps`。
 - 某些 ROM 可能在 `postAppSpecialize` 之后才创建或替换应用专属挂载。如果配置的目标缺失或被覆盖，请先检查 `/proc/<target-pid>/mountinfo` 和挂载应用日志，再调整路径。

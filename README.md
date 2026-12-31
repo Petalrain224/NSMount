@@ -3,11 +3,13 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 NSMount is a root/Zygisk mount-namespace manager. A **space** is a named set of
-mount rules. When a mapped app starts, NSMount waits until Android has finished
-app specialization, then applies the space's mount rules to that app's final
-private mount namespace. The app process never reads the root-only
-configuration itself: the root companion and daemon re-check every request.
-Unmapped apps receive `kNotFound`, no namespace FD, and no NSMount mounts.
+mount rules. This branch keeps the resident space-holder design: when a mapped
+app starts, NSMount waits until Android has finished app specialization, then
+applies the space's mount rules inside the holder's shared space namespace and
+relies on mount propagation to deliver them into the app's final private mount
+namespace. The app process never reads the root-only configuration itself: the
+root companion and daemon re-check every request. Unmapped apps receive
+`kNotFound`, no namespace FD, and no NSMount mounts.
 
 ## Design
 
@@ -116,7 +118,7 @@ After force-stopping and starting a mapped app:
 # App/companion decisions, mapping resolution, and mount-apply results
 adb logcat -d -s NSMount
 
-# Daemon-side authorization, mapping resolution, and applier/mount errors
+# Daemon-side authorization, mapping resolution, holder, and mount errors
 adb shell su -c 'tail -n 200 /data/adb/nsmount/daemon.log'
 
 # Confirm the target entered a different mount namespace and can see mounts
@@ -132,10 +134,13 @@ failed` in logcat and in `daemon.log`.
 
 ## Known device risks
 
-- Applying mounts after specialization depends on the root companion being
-  able to open `/proc/<pid>/ns/mnt`, and on the daemon/applier retaining the
-  capabilities needed for `setns()` and `mount()`. Failures are logged by the
-  companion (`cannot open final app mount namespace`) and by the applier.
+- Mounts in this branch are created in the holder's shared space namespace S
+  and rely on propagation into the app's final namespace. Android creates
+  app-specific private mounts after `preAppSpecialize`, including the tmpfs on
+  `/data/user` and the `/data/user/<uid>/<pkg>` bind mount. Those mounts are
+  private, so a later mount created in S can land below them and be hidden. For
+  targets inside an app's private directory, use the final-namespace apply path
+  on `main` instead.
 - SELinux policy must permit the companion/daemon/`SCM_RIGHTS` path and
   namespace operations on the device.
 - `DLCLOSE_MODULE_LIBRARY` removes this module's library after specialization,
